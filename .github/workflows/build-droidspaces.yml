@@ -11,9 +11,6 @@ on:
         description: 'Keep DEBUG_INFO (1) or strip it (0)'
         required: false
         default: '0'
-  push:
-    branches:
-      - droidspaces-ci
 
 permissions:
   contents: read
@@ -56,7 +53,7 @@ jobs:
 
       - name: Verify droidspaces config
         run: |
-          grep -E '^CONFIG_(PID_NS|IPC_NS|SYSVIPC|DEVTMPFS|MACVLAN|IP6_NF_NAT|IP6_NF_TARGET_MASQUERADE|CGROUP_PIDS|USER_NS)=y' out/.config
+          grep -E '^CONFIG_(PID_NS|IPC_NS|SYSVIPC|POSIX_MQUEUE|DEVTMPFS|MACVLAN|IP6_NF_NAT|IP6_NF_TARGET_MASQUERADE|CGROUP_PIDS|USER_NS|CGROUP_DEVICE|CGROUP_NET_PRIO|NETFILTER_XT_MATCH_ADDRTYPE|BRIDGE_NETFILTER|NF_TABLES|MODVERSIONS)=y' out/.config
 
       - name: Upload kernel artifacts
         uses: actions/upload-artifact@v4
