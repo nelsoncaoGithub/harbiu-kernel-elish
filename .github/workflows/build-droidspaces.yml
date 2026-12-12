@@ -11,9 +11,6 @@ on:
         description: 'Keep DEBUG_INFO (1) or strip it (0)'
         required: false
         default: '0'
-  push:
-    branches:
-      - droidspaces-ci
 
 permissions:
   contents: read
@@ -56,10 +53,11 @@ jobs:
 
       - name: Verify embedded config
         run: |
-          zcat out/kernel/config_data.gz | head -4
-          zcat out/kernel/config_data.gz | head -4 | grep -q 'Linux/arm64 4.19.325'
-          zcat out/kernel/config_data.gz | grep -q '^CONFIG_PID_NS=y'
-          zcat out/kernel/config_data.gz | grep -q '^CONFIG_IPC_NS=y'
+          zcat out/kernel/config_data.gz > out/embedded.config
+          head -4 out/embedded.config
+          grep -q 'Linux/arm64 4.19.325' out/embedded.config
+          grep -q '^CONFIG_PID_NS=y' out/embedded.config
+          grep -q '^CONFIG_IPC_NS=y' out/embedded.config
 
       - name: Verify droidspaces config
         run: |
