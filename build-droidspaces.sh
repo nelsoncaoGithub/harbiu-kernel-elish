@@ -54,9 +54,26 @@ fi
 
 make "${MAKE_ARGS[@]}" olddefconfig
 
+echo "== force embedded config regeneration from out/.config =="
+# The tree's kernel/Makefile normally embeds arch/arm64/configs/elish_stock-defconfig
+# for MIUI builds (that file is the old 4.19.113 vendor config). Patch 03 makes
+# config_data.gz depend on $(KCONFIG_CONFIG) instead. Remove existing artifacts so
+# the Image build regenerates and relinks kernel/configs.o.
+rm -f kernel/config_data.gz out/kernel/config_data.gz out/kernel/config_data.h out/kernel/configs.o
+echo "== pre-check .config (this is what will be embedded) =="
+head -4 out/.config
+if ! grep -q '^CONFIG_PID_NS=y' out/.config; then
+    echo "ERROR: out/.config lacks CONFIG_PID_NS=y"
+    exit 1
+fi
+if ! grep -q '^CONFIG_IPC_NS=y' out/.config; then
+    echo "ERROR: out/.config lacks CONFIG_IPC_NS=y"
+    exit 1
+fi
+
 echo "== verify required options =="
 fail=0
-for c in PID_NS IPC_NS SYSVIPC POSIX_MQUEUE DEVTMPFS MACVLAN IP6_NF_NAT \
+for c in PID_NS IPC_NS SYSVIPC POSIX_MQUEUE DEVTMPFS CFS_BANDWIDTH MACVLAN IP6_NF_NAT \
          IP6_NF_TARGET_MASQUERADE CGROUP_PIDS USER_NS CGROUP_DEVICE CGROUP_NET_PRIO \
          NETFILTER_XT_MATCH_ADDRTYPE BRIDGE_NETFILTER NF_TABLES MODVERSIONS; do
     if grep -q "^CONFIG_${c}=y" out/.config; then
@@ -73,6 +90,12 @@ fi
 
 echo "== build Image (jobs=$JOBS) =="
 make "${MAKE_ARGS[@]}" -j"$JOBS" Image
+
+echo "== final embedded config check =="
+zcat out/kernel/config_data.gz | head -4
+zcat out/kernel/config_data.gz | head -4 | grep -q 'Linux/arm64 4.19.325'
+zcat out/kernel/config_data.gz | grep -q '^CONFIG_PID_NS=y'
+zcat out/kernel/config_data.gz | grep -q '^CONFIG_IPC_NS=y'
 
 cp -f out/.config out/config.droidspaces
 ls -l out/arch/arm64/boot/Image
