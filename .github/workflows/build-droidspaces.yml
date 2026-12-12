@@ -49,12 +49,14 @@ jobs:
           JOBS: ${{ github.event.inputs.jobs }}
           KEEP_DEBUG_INFO: ${{ github.event.inputs.debug_info }}
           CCACHE_DIR: ${{ runner.temp }}/ccache
+        shell: bash
         run: |
+          set -o pipefail
           bash build-droidspaces.sh 2>&1 | tee build.log
 
       - name: Verify droidspaces config
         run: |
-          grep -E '^CONFIG_(PID_NS|IPC_NS|SYSVIPC|DEVTMPFS|MACVLAN|IP6_NF_NAT|IP6_NF_TARGET_MASQUERADE|CGROUP_PIDS|USER_NS)=' out/.config
+          grep -E '^CONFIG_(PID_NS|IPC_NS|SYSVIPC|DEVTMPFS|MACVLAN|IP6_NF_NAT|IP6_NF_TARGET_MASQUERADE|CGROUP_PIDS|USER_NS)=y' out/.config
 
       - name: Upload kernel artifacts
         uses: actions/upload-artifact@v4

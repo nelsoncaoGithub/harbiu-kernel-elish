@@ -23,7 +23,12 @@ MAKE_ARGS=(
 echo "== apply droidspaces patches =="
 for p in patches/droidspaces/*.patch; do
     [ -f "$p" ] || continue
-    git apply --verbose "$p"
+    target="$(sed -n 's#^diff --git a/\([^ ]*\) b/.*#\1#p' "$p" | head -1)"
+    if [ -n "$target" ] && [ ! -e "$target" ]; then
+        echo "SKIP $p (target $target not present in this tree)"
+        continue
+    fi
+    patch -p1 --forward < "$p"
 done
 
 echo "== baseline defconfig =="
@@ -36,7 +41,7 @@ scripts/config --file out/.config \
     -e DEVTMPFS -e MACVLAN -e VETH -e BRIDGE -e TUN \
     -e NETFILTER -e NF_NAT -e IP6_NF_IPTABLES -e IP6_NF_NAT -e IP6_NF_TARGET_MASQUERADE \
     -e CGROUPS -e CGROUP_PIDS -e CGROUP_DEVICE -e CGROUP_FREEZER -e CGROUP_SCHED -e CGROUP_CPUACCT \
-    -e OVERLAY_FS -e SECCOMP -e SECCOMP_FILTER
+    -e OVERLAY_FS -e SECCOMP -e SECCOMP_FILTER || true
 
 if [ "$KEEP_DEBUG_INFO" != "1" ]; then
     scripts/config --file out/.config -d DEBUG_INFO -d DEBUG_INFO_DWARF4 || true
