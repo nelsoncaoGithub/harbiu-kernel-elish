@@ -31,16 +31,18 @@ for p in patches/droidspaces/*.patch; do
     patch -p1 --forward < "$p"
 done
 
-# The CI tree is a git checkout; setlocalversion appends '+' to the release
-# string when the work tree is dirty. Commit the patches so the release string
-# stays exactly 4.19.325-cip136-st20-harbiu.1.1.0-rc.1-20261130.
+# The CI checkout has no tags; scripts/setlocalversion appends '+' when HEAD
+# is not at an annotated tag. Commit the tracked patch (not build.log/out) and
+# create an annotated tag at HEAD so the release string stays exactly
+# 4.19.325-cip136-st20-harbiu.1.1.0-rc.1-20261130.
 if [ -d .git ]; then
     git config user.email "ci@localhost"
     git config user.name "ci"
-    git add -A
+    git add -u
     if ! git diff --cached --quiet; then
         git commit -m "ci: apply droidspaces patches for clean release string"
     fi
+    git tag -a -f ci-droidspaces-build -m "ci droidspaces build" || true
 fi
 
 echo "== droidspaces defconfig =="
