@@ -7,6 +7,9 @@ export PATH="$HOME/zyc-clang/bin:$PATH"
 export CCACHE_DIR="${CCACHE_DIR:-$HOME/.cache/ccache_droidspaces}"
 export CCACHE_COMPILERCHECK=content
 export CCACHE_SLOPPINESS=time_macros,include_file_mtime,include_file_ctime
+# HARBIU.md build recipe: empty LOCALVERSION makes setlocalversion skip the
+# '+' suffix. The annotated tag below is a second layer of protection.
+export LOCALVERSION=
 
 JOBS="${JOBS:-$(nproc)}"
 KEEP_DEBUG_INFO="${KEEP_DEBUG_INFO:-0}"
