@@ -95,10 +95,11 @@ echo "== build Image (jobs=$JOBS) =="
 make "${MAKE_ARGS[@]}" -j"$JOBS" Image
 
 echo "== final embedded config check =="
-zcat out/kernel/config_data.gz | head -4
-zcat out/kernel/config_data.gz | head -4 | grep -q 'Linux/arm64 4.19.325'
-zcat out/kernel/config_data.gz | grep -q '^CONFIG_PID_NS=y'
-zcat out/kernel/config_data.gz | grep -q '^CONFIG_IPC_NS=y'
+zcat out/kernel/config_data.gz > out/embedded.config
+head -4 out/embedded.config
+grep -q 'Linux/arm64 4.19.325' out/embedded.config
+grep -q '^CONFIG_PID_NS=y' out/embedded.config
+grep -q '^CONFIG_IPC_NS=y' out/embedded.config
 
 cp -f out/.config out/config.droidspaces
 ls -l out/arch/arm64/boot/Image
