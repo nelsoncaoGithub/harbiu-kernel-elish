@@ -1,0 +1,64 @@
+name: Build Droidspaces Kernel
+
+on:
+  workflow_dispatch:
+    inputs:
+      jobs:
+        description: 'Parallel build jobs (leave empty for nproc)'
+        required: false
+        default: '2'
+      debug_info:
+        description: 'Keep DEBUG_INFO (1) or strip it (0)'
+        required: false
+        default: '0'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential bc bison flex libssl-dev libelf-dev \
+            cpio zip unzip wget curl git patch python3 perl ccache \
+            binutils-aarch64-linux-gnu binutils-arm-linux-gnueabi
+
+      - name: Setup ZyC-Clang 16
+        run: |
+          mkdir -p "$HOME/zyc-clang"
+          cd "$HOME/zyc-clang"
+          wget -q --tries=3 --timeout=60 \
+            https://github.com/ZyCromerZ/Clang/releases/download/16.0.6-20260510-release/Clang-16.0.6-20260510.tar.gz
+          tar -zxf Clang-16.0.6-20260510.tar.gz
+          "$HOME/zyc-clang/bin/clang" --version
+
+      - name: Build kernel
+        env:
+          JOBS: ${{ github.event.inputs.jobs }}
+          KEEP_DEBUG_INFO: ${{ github.event.inputs.debug_info }}
+          CCACHE_DIR: ${{ runner.temp }}/ccache
+        run: |
+          bash build-droidspaces.sh 2>&1 | tee build.log
+
+      - name: Verify droidspaces config
+        run: |
+          grep -E '^CONFIG_(PID_NS|IPC_NS|SYSVIPC|DEVTMPFS|MACVLAN|IP6_NF_NAT|IP6_NF_TARGET_MASQUERADE|CGROUP_PIDS|USER_NS)=' out/.config
+
+      - name: Upload kernel artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-droidspaces
+          if-no-files-found: error
+          path: |
+            out/arch/arm64/boot/Image
+            out/.config
+            build.log
