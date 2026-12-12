@@ -31,6 +31,18 @@ for p in patches/droidspaces/*.patch; do
     patch -p1 --forward < "$p"
 done
 
+# The CI tree is a git checkout; setlocalversion appends '+' to the release
+# string when the work tree is dirty. Commit the patches so the release string
+# stays exactly 4.19.325-cip136-st20-harbiu.1.1.0-rc.1-20261130.
+if [ -d .git ]; then
+    git config user.email "ci@localhost"
+    git config user.name "ci"
+    git add -A
+    if ! git diff --cached --quiet; then
+        git commit -m "ci: apply droidspaces patches for clean release string"
+    fi
+fi
+
 echo "== droidspaces defconfig =="
 make "${MAKE_ARGS[@]}" elish_droidspaces_defconfig
 
