@@ -1,0 +1,40 @@
+--- a/kernel/pid.c
++++ b/kernel/pid.c
+@@ -249,8 +249,11 @@
+ 	}
+ 
+ 	if (unlikely(is_child_reaper(pid))) {
+-		if (pid_ns_prepare_proc(ns))
++		if (pid_ns_prepare_proc(ns)) {
++			/* upstream 8896c23d2ef8: never leave an init without proc_mnt */
++			disable_pid_allocation(ns);
+ 			goto out_free;
++		}
+ 	}
+ 
+ 	get_pid_ns(ns);
+--- a/fs/proc/root.c
++++ b/fs/proc/root.c
+@@ -266,5 +266,9 @@
+ 
+ void pid_ns_release_proc(struct pid_namespace *ns)
+ {
+-	kern_unmount(ns->proc_mnt);
+-}
++	struct vfsmount *mnt = ns->proc_mnt;
++
++	/* clear before unmount so a repeated call cannot double-put */
++	ns->proc_mnt = NULL;
++	kern_unmount(mnt);
++}
+--- a/fs/proc/base.c
++++ b/fs/proc/base.c
+@@ -4127,6 +4127,8 @@
+ 
+ 	for (i = 0; i <= pid->level; i++) {
+ 		upid = &pid->numbers[i];
++		if (!upid->ns->proc_mnt)
++			continue;
+ 		proc_flush_task_mnt(upid->ns->proc_mnt, upid->nr,
+ 					tgid->numbers[i].nr);
+ 	}
