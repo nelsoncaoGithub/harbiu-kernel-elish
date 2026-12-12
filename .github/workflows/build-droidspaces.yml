@@ -11,6 +11,9 @@ on:
         description: 'Keep DEBUG_INFO (1) or strip it (0)'
         required: false
         default: '0'
+  push:
+    branches:
+      - droidspaces-ci
 
 permissions:
   contents: read
