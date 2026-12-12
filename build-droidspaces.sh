@@ -31,27 +31,20 @@ for p in patches/droidspaces/*.patch; do
     patch -p1 --forward < "$p"
 done
 
-echo "== baseline defconfig =="
-make "${MAKE_ARGS[@]}" harbiu_1126_defconfig
+echo "== droidspaces defconfig =="
+make "${MAKE_ARGS[@]}" elish_droidspaces_defconfig
 
-echo "== enable droidspaces kernel options =="
-scripts/config --file out/.config \
-    -e SYSVIPC -e POSIX_MQUEUE -e NAMESPACES \
-    -e PID_NS -e IPC_NS -e UTS_NS -e NET_NS -e USER_NS \
-    -e DEVTMPFS -e MACVLAN -e VETH -e BRIDGE -e TUN \
-    -e NETFILTER -e NF_NAT -e IP6_NF_IPTABLES -e IP6_NF_NAT -e IP6_NF_TARGET_MASQUERADE \
-    -e CGROUPS -e CGROUP_PIDS -e CGROUP_DEVICE -e CGROUP_FREEZER -e CGROUP_SCHED -e CGROUP_CPUACCT \
-    -e OVERLAY_FS -e SECCOMP -e SECCOMP_FILTER || true
-
-if [ "$KEEP_DEBUG_INFO" != "1" ]; then
-    scripts/config --file out/.config -d DEBUG_INFO -d DEBUG_INFO_DWARF4 || true
+if [ "$KEEP_DEBUG_INFO" = "1" ]; then
+    scripts/config --file out/.config -e DEBUG_INFO || true
 fi
 
 make "${MAKE_ARGS[@]}" olddefconfig
 
 echo "== verify required options =="
 fail=0
-for c in PID_NS IPC_NS SYSVIPC DEVTMPFS MACVLAN IP6_NF_NAT IP6_NF_TARGET_MASQUERADE CGROUP_PIDS USER_NS; do
+for c in PID_NS IPC_NS SYSVIPC POSIX_MQUEUE DEVTMPFS MACVLAN IP6_NF_NAT \
+         IP6_NF_TARGET_MASQUERADE CGROUP_PIDS USER_NS CGROUP_DEVICE CGROUP_NET_PRIO \
+         NETFILTER_XT_MATCH_ADDRTYPE BRIDGE_NETFILTER NF_TABLES MODVERSIONS; do
     if grep -q "^CONFIG_${c}=y" out/.config; then
         echo "OK   CONFIG_${c}=y"
     else
