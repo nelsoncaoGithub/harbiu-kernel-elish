@@ -55,11 +55,6 @@ if [ "$KEEP_DEBUG_INFO" = "1" ]; then
     scripts/config --file out/.config -e DEBUG_INFO || true
 fi
 
-# PID-namespace crash diagnostics: do not hard-panic on refcount / data
-# corruption reports, so the oops trace can be captured via dmesg/mtdoops.
-# Do NOT ship this configuration as the production kernel.
-scripts/config --file out/.config -d PANIC_ON_REFCOUNT_ERROR -d BUG_ON_DATA_CORRUPTION || true
-
 make "${MAKE_ARGS[@]}" olddefconfig
 
 echo "== force embedded config regeneration from out/.config =="
