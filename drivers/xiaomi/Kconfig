@@ -52,6 +52,13 @@ config SF_BINDER
 	help
 	  Xiaomi restore surfaceflinger binder priority FIFO
 
+config XR_FBT
+	bool "xr_fbt: /dev/xr_fbt SET_MIN responder for the desktop engine"
+	depends on SCHED_WALT
+	help
+	  Provides /dev/xr_fbt (ioctl _IOW('x',12,24)). Actions are off by default
+	  and enabled at runtime via /sys/module/xr_fbt/parameters/act_sched, act_freq.
+
 source "drivers/xiaomi/fragmention/Kconfig"
 
 endif
