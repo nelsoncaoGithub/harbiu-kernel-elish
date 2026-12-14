@@ -1,0 +1,127 @@
+name: Build xr_fbt module
+
+# 在与运行内核完全相同的提交、配置、工具链下：先完整编内核（产生同一份 Module.symvers），
+# 再用同一棵树编译 out-of-tree 模块 xr_fbt.ko，并校验 vermagic。
+# 只在 xr-fbt 分支被推送时或手动触发时运行。
+
+on:
+  workflow_dispatch:
+    inputs:
+      jobs:
+        description: 'Parallel build jobs'
+        required: false
+        default: '2'
+  push:
+    branches:
+      - xr-fbt
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential bc bison flex libssl-dev libelf-dev \
+            cpio zip unzip wget curl git patch python3 perl ccache kmod \
+            binutils-aarch64-linux-gnu binutils-arm-linux-gnueabi
+
+      - name: Setup ZyC-Clang 16
+        run: |
+          mkdir -p "$HOME/zyc-clang"
+          cd "$HOME/zyc-clang"
+          wget -q --tries=3 --timeout=60 \
+            https://github.com/ZyCromerZ/Clang/releases/download/16.0.6-20260510-release/Clang-16.0.6-20260510.tar.gz
+          tar -zxf Clang-16.0.6-20260510.tar.gz
+          "$HOME/zyc-clang/bin/clang" --version
+
+      - name: Build kernel (same recipe as the running kernel)
+        env:
+          JOBS: ${{ github.event.inputs.jobs }}
+          CCACHE_DIR: ${{ runner.temp }}/ccache
+        shell: bash
+        run: |
+          set -o pipefail
+          bash build-droidspaces.sh 2>&1 | tee build.log
+
+      - name: Verify kernel release
+        shell: bash
+        run: |
+          REL="$(cat out/include/config/kernel.release)"
+          echo "kernel.release=$REL"
+          test "$REL" = "4.19.325-cip136-st20-harbiu.1.1.0-rc.1-20261130"
+
+      - name: Record Module.symvers hash (compare with the run that built the running kernel)
+        shell: bash
+        run: |
+          sha256sum out/Module.symvers | tee symvers.sha256
+          # 运行内核对应构建(#11)的 Module.symvers 的 sha256 前 16 位: 96319bbe8404dab9
+          if sha256sum out/Module.symvers | grep -q '^96319bbe8404dab9'; then
+            echo "SYMVERS_MATCH=yes" | tee symvers_check.txt
+          else
+            echo "SYMVERS_MATCH=NO" | tee symvers_check.txt
+          fi
+          if diff -q out/config.droidspaces out/.config >/dev/null 2>&1; then echo "CONFIG_COPY_OK"; fi
+
+      - name: Build xr_fbt module
+        shell: bash
+        run: |
+          set -o pipefail
+          export PATH="$HOME/zyc-clang/bin:$PATH"
+          export LOCALVERSION=
+          make ARCH=arm64 SUBARCH=arm64 O=out CC=clang HOSTCC=clang \
+            CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi- CROSS_COMPILE_COMPAT=arm-linux-gnueabi- \
+            LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
+            M="$PWD/xr_fbt" modules 2>&1 | tee xr_fbt_build.log
+          ls -l xr_fbt/xr_fbt.ko
+
+      - name: Verify module vermagic and imported symbols
+        shell: bash
+        run: |
+          export PATH="$HOME/zyc-clang/bin:$PATH"
+          VM="$(modinfo -F vermagic xr_fbt/xr_fbt.ko)"
+          echo "vermagic=$VM" | tee xr_fbt_vermagic.txt
+          test "$VM" = "4.19.325-cip136-st20-harbiu.1.1.0-rc.1-20261130 SMP preempt mod_unload modversions aarch64"
+          modinfo xr_fbt/xr_fbt.ko | tee xr_fbt_modinfo.txt
+          llvm-nm -u xr_fbt/xr_fbt.ko | tee xr_fbt_undefined.txt
+          # 每个未定义符号都必须在 Module.symvers 中存在（否则 insmod 会报 Unknown symbol）
+          missing=0
+          while read -r _ sym; do
+            case "$sym" in
+              _GLOBAL_OFFSET_TABLE_|module_layout) continue ;;
+            esac
+            if ! grep -qE "[[:space:]]${sym}[[:space:]]" out/Module.symvers; then
+              echo "NOT IN SYMVERS: $sym"; missing=1
+            fi
+          done < <(llvm-nm -u xr_fbt/xr_fbt.ko | awk '{print $1" "$2}')
+          echo "missing_symbols=$missing" | tee -a xr_fbt_undefined.txt
+          sha256sum xr_fbt/xr_fbt.ko | tee xr_fbt_ko.sha256
+
+      - name: Upload module artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xr-fbt-module
+          if-no-files-found: warn
+          path: |
+            xr_fbt/xr_fbt.ko
+            xr_fbt_build.log
+            xr_fbt_vermagic.txt
+            xr_fbt_modinfo.txt
+            xr_fbt_undefined.txt
+            xr_fbt_ko.sha256
+            symvers.sha256
+            symvers_check.txt
+            build.log
+            out/Module.symvers
+            out/config.droidspaces
