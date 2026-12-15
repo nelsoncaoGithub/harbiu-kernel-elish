@@ -1,746 +1,974 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * xr_fbt - out-of-tree /dev/xr_fbt for 4.19 (harbiu) kernels.
+ * xr_fbt v2 - /dev/xr_fbt QoS 接口（官方 xr_qi qi_set_qos 一族）的 4.19 适配实现
  *
- * Protocol: see README.md (ioctl 0x4018780C, struct xr_fbt_req, 24 bytes).
+ * 目标内核：Linux 4.19.325 Harbiu（elish），arm64，SMP，PREEMPT，WALT，
+ *           无 UCLAMP_TASK，无 vendor hooks。built-in 驱动（不是模块）。
  *
- *   v0 (default, act_sched=0 act_freq=0): empty shell. Validates, counts, logs.
- *   v1 act_sched=1: SET_MIN(7) sets per-task boost TASK_BOOST_ON_MID (with a
- *                   boost_period fallback expiry), SET_MIN(0) clears it.
- *   v1 act_freq=1 : refcounted (0->1 / 1->0 edges only), asynchronous
- *                   (workqueue) temporary minimum frequency on the policy of
- *                   cluster_cpu via a CPUFREQ_ADJUST notifier +
- *                   cpufreq_update_policy().
+ * 规格来源（冲突时以报告为准）：
+ *   分析报告/31-libxqos协议规格.md   §3 ioctl 表、§3.2 返回值、§5 效果、§6 驱动规格、§6.4 安全检查
+ *   分析报告/30-官方桌面流畅通道清单.md §1 官方 perf_actuator.ko 的 xr_fbt 分发器
+ *   分析报告/32-xr_fbt_v2代码审查.md   M1、S1、S3–S6 的修复
  *
- * NOT compiled/tested by the author. Everything marked "unverified" in
- * README.md must be validated on the device.
+ * 注释里的标记：
+ *   [官方]   与官方 perf_actuator / xr_qi / xr_qs 行为一致（报告里标【确认】的部分）
+ *   [适配]   4.19 上为实现同一行为而做的改写
+ *   [保守]   官方细节不明，或官方机制在 4.19 不存在，采取的保守处理
+ *   [加固]   官方没有、为防止非特权应用滥用而增加的限制（报告 32）
+ *
+ * 与 v1（D:\xr_fbt\xr_fbt.c）的关系：v1 的 nr=12 SET_MIN 语义已整体删除。
+ * 官方分发器对 nr>=12 一律返回 -ERANGE，本驱动保持一致（报告 30 §1.2）。
+ * 这会有意关闭 v1 打通的桌面引擎 UclampCpuBoost 通路（与官方设备一致）。
  */
+
 #define pr_fmt(fmt) "xr_fbt: " fmt
 
 #include <linux/module.h>
+#include <linux/moduleparam.h>
 #include <linux/kernel.h>
 #include <linux/init.h>
-#include <linux/miscdevice.h>
+#include <linux/types.h>
+#include <linux/errno.h>
 #include <linux/fs.h>
+#include <linux/miscdevice.h>
+#include <linux/ioctl.h>
 #include <linux/uaccess.h>
 #include <linux/compat.h>
-#include <linux/sched.h>
-#include <linux/sched/clock.h>
-#include <linux/pid.h>
-#include <linux/rcupdate.h>
-#include <linux/spinlock.h>
-#include <linux/atomic.h>
+#include <linux/mutex.h>
 #include <linux/workqueue.h>
-#include <linux/cpufreq.h>
-#include <linux/cpumask.h>
-#include <linux/cpu.h>
-#include <linux/jiffies.h>
-#include <linux/math64.h>
-#include <linux/ioctl.h>
-#include <linux/types.h>
+#include <linux/atomic.h>
+#include <linux/rcupdate.h>
+#include <linux/pid.h>
+#include <linux/sched.h>
+#include <linux/sched/signal.h>
+#include <linux/sched/task.h>
+#include <linux/cred.h>
+#include <linux/uidgid.h>
+#include <linux/printk.h>
+#include <linux/string.h>	/* memset；kstrtoint、clamp 在 4.19 的 linux/kernel.h */
 
-#ifndef CONFIG_SMP
-#error "xr_fbt needs CONFIG_SMP (task_struct boost fields / per_task_boost live in SMP paths)"
-#endif
+/* ------------------------------------------------------------------------ */
+/* 协议常量（报告 31 §3、§6.1）                                              */
+/* ------------------------------------------------------------------------ */
 
-/* ------------------------------------------------------------------ ABI */
-
-struct xr_fbt_req {
-	__u32 op;	/* 0 = GET_SUPPORT, 1 = SET_MIN */
-	__u32 tid;	/* target thread (NOT the caller) */
-	__u32 val;	/* SET_MIN: 7 = begin, 0 = end */
-	__u32 pad;	/* ignored: userspace leaves stack garbage here */
-	__u64 out;	/* GET_SUPPORT: user ptr to u32; SET_MIN: NULL, never touched */
+/* 8 字节请求体；arm64 与 arm32 布局相同，compat 直接复用（报告 31 §3） */
+struct xr_qos_req {
+	__u32 qos;	/* nr7: qos_mask；nr8/9: 出参；nr11: enable（库固定写 1） */
+	__s32 tid;	/* nr7/9/11: tid；nr8: pid（须为线程组组长） */
 };
 
-#define XR_FBT_IOC_MAGIC	'x'
-#define XR_FBT_IOCTL		_IOW(XR_FBT_IOC_MAGIC, 12, struct xr_fbt_req)
+#define XR_FBT_MAGIC		'x'	/* 0x78 */
+#define XR_FBT_NR_LIMIT		12	/* [官方] nr >= 12 -> -ERANGE */
 
-#define XR_FBT_OP_GET_SUPPORT	0
-#define XR_FBT_OP_SET_MIN	1
-#define XR_FBT_VAL_BEGIN	7
-#define XR_FBT_VAL_END		0
+#define XR_SET_TID_QOS_EXT	_IOW(XR_FBT_MAGIC, 7, struct xr_qos_req)	/* 0x40087807 */
+#define XR_GET_PID_QOS_EXT	_IOWR(XR_FBT_MAGIC, 8, struct xr_qos_req)	/* 0xC0087808 */
+#define XR_GET_TID_QOS_EXT	_IOWR(XR_FBT_MAGIC, 9, struct xr_qos_req)	/* 0xC0087809 */
+#define XR_SET_ASYNC_BINDER	_IOW(XR_FBT_MAGIC, 11, struct xr_qos_req)	/* 0x4008780B */
 
-/* ----------------------------------------------------------- parameters */
+/* qos_mask 位域（报告 31 §3.1） */
+#define QOS_LVL(m)		((m) & 0xFu)		/* 0=复位，库只发 0、3..10 */
+#define QOS_SCHED(m)		(((m) >> 4) & 0x3u)	/* 0 NORMAL，1 RT，2 VIP */
+#define QOS_FLAGS(m)		((m) & 0xC0u)		/* 语义未知，原样存储 */
+#define QOS_LVL_LIMIT		11			/* [官方] 内核只拒绝 level >= 11 */
+#define QOS_SCHED_RT		1
 
-static int act_sched;			/* 0 = off (default) */
-static int act_freq;			/* 0 = off (default) */
-static int allow_cross;			/* 1 = allow target tgid != caller tgid (debug) */
-static int boost_ms = 100;		/* per-task boost_period fallback, 1..1000 */
-static int boost_keep_ms;		/* SET_MIN(0): 0 = clear now, >0 = keep this long */
-static int freq_khz = 1574400;
-static int cluster_cpu = 4;
-static int hold_ms = 15;		/* release hysteresis, 0..200 */
-static int max_ms = 200;		/* hard cap for a held request, 10..5000 */
-static int debug;			/* 1 = per-SET_MIN ratelimited log (default 0) */
+/*
+ * [官方] xr_qs：level 9 + RT 时 rt_priority = 99 - g_ui_prio/g_render_prio，
+ * 官方默认 98，即 rt_priority 1。
+ * [保守] level 7/8/10 的官方 prio 来源（qi +0x98/+0xa0 字段）不明，统一用 1。
+ */
+#define XR_RT_PRIO		1
 
-module_param(act_sched, int, 0644);
-MODULE_PARM_DESC(act_sched, "1: SET_MIN sets per-task boost TASK_BOOST_ON_MID (default 0)");
-module_param(act_freq, int, 0644);
-MODULE_PARM_DESC(act_freq, "1: SET_MIN raises policy min freq asynchronously (default 0)");
-module_param(allow_cross, int, 0644);
-MODULE_PARM_DESC(allow_cross, "1: allow cross-process target (debug only, default 0)");
-module_param(boost_ms, int, 0644);
-MODULE_PARM_DESC(boost_ms, "per-task boost_period fallback expiry in ms (default 100)");
-module_param(boost_keep_ms, int, 0644);
-MODULE_PARM_DESC(boost_keep_ms, "on SET_MIN(0) keep boost this many ms instead of clearing (default 0)");
-module_param(freq_khz, int, 0644);
-MODULE_PARM_DESC(freq_khz, "temporary policy min freq in kHz; must be a table entry (default 1574400)");
-module_param(cluster_cpu, int, 0644);
-MODULE_PARM_DESC(cluster_cpu, "any CPU of the target policy (default 4 = policy4)");
-module_param(hold_ms, int, 0644);
-MODULE_PARM_DESC(hold_ms, "hysteresis before dropping the freq floor (default 15)");
-module_param(max_ms, int, 0644);
-MODULE_PARM_DESC(max_ms, "fallback: force-release any request held longer than this (default 200)");
-module_param(debug, int, 0644);
-MODULE_PARM_DESC(debug, "1: ratelimited log line per SET_MIN (default 0)");
+#define XR_TBL_SIZE		1024			/* 跟踪表固定上限 */
+#define XR_ENT_PER_UID		64			/* [加固] 非特权 uid 最多占用的条目数（S1） */
+#define XR_RT_PER_UID_MIN	1
+#define XR_RT_PER_UID_MAX	64
+#define XR_GC_PERIOD		(5 * HZ)		/* 死线程条目回收周期 */
 
-/* ------------------------------------------------------------- counters */
+#define AID_ROOT		0
+#define AID_SYSTEM		1000
 
-static atomic_t c_get = ATOMIC_INIT(0);
-static atomic_t c_set7 = ATOMIC_INIT(0);
-static atomic_t c_set0 = ATOMIC_INIT(0);
-static atomic_t c_reject = ATOMIC_INIT(0);
-static atomic_t c_boost_set = ATOMIC_INIT(0);
-static atomic_t c_boost_clr = ATOMIC_INIT(0);
-static atomic_t c_boost_foreign = ATOMIC_INIT(0);	/* boost owned by someone else: skipped */
-static atomic_t c_freq_raise = ATOMIC_INIT(0);
-static atomic_t c_freq_release = ATOMIC_INIT(0);
-static atomic_t c_slot_full = ATOMIC_INIT(0);
-static atomic_t c_timeout = ATOMIC_INIT(0);		/* max_ms force releases */
-static atomic_t held_cnt = ATOMIC_INIT(0);		/* number of held slots (refcount) */
+/* ------------------------------------------------------------------------ */
+/* 模块参数与计数器                                                          */
+/* ------------------------------------------------------------------------ */
+
+/*
+ * qos_rt：总开关，默认 0。
+ *   0：nr7 只校验并存储 qos_mask，返回 0，不改任何调度属性。
+ *      对应官方 xr_qs 的 sched_enable==0（xr_qi 照常存储，xr_qs 不做事）。
+ *   1：按 §5 的规则对 level 7..10 + RT 的线程设置 SCHED_RR rt_priority 1。
+ * 1 -> 0 时，立即把本驱动设置过 RT 的线程全部恢复（回滚开关，非官方行为，
+ * 官方没有运行时回滚的需求；这里为了上线实测能一键撤销）。
+ *
+ * rt_per_uid_max：[加固] 非特权调用者（uid 不是 0/1000）以同一 uid 名义
+ * 持有的本驱动 RT 线程数上限，默认 4，范围 1..64，越界写入时夹到范围内。
+ * 超限的请求只存储、不改调度、返回 0（与 qos_rt=0 一样静默，避免 libxqos
+ * 刷日志）。调小上限不会撤销已有的 RT，只影响之后的请求。
+ */
+static int qos_rt;
+static int rt_per_uid_max = 4;
+static int debug;
+static bool xr_inited;	/* init 完成后才允许 qos_rt 回调去碰跟踪表 */
+
+static atomic_t c_set = ATOMIC_INIT(0);		/* nr7 调用次数 */
+static atomic_t c_rt_set = ATOMIC_INIT(0);	/* 实际设置 RT 的次数 */
+static atomic_t c_rt_clr = ATOMIC_INIT(0);	/* 撤销本驱动 RT 记录的次数 */
+static atomic_t c_rt_foreign = ATOMIC_INIT(0);	/* 目标已是别人的 RT/DL，或已被别人改过 */
+static atomic_t c_rt_err = ATOMIC_INIT(0);	/* sched_setscheduler_nocheck 失败 */
+static atomic_t c_rt_capped = ATOMIC_INIT(0);	/* 超过 rt_per_uid_max，只存储 */
+static atomic_t c_store_only = ATOMIC_INIT(0);	/* nr7 只存储、未改调度 */
+static atomic_t c_reject = ATOMIC_INIT(0);	/* 参数/权限/拷贝校验失败 */
+static atomic_t c_srch = ATOMIC_INIT(0);	/* 目标线程不存在 */
+static atomic_t c_full = ATOMIC_INIT(0);	/* 全表满 */
+static atomic_t c_full_uid = ATOMIC_INIT(0);	/* 单 uid 条目配额满 */
+static atomic_t c_get = ATOMIC_INIT(0);		/* nr8 + nr9 */
+static atomic_t c_async = ATOMIC_INIT(0);	/* nr11 */
+static atomic_t c_other = ATOMIC_INIT(0);	/* 'x' 且 nr<12 但不是 7/8/9/11 的完整 cmd */
+static atomic_t c_erange = ATOMIC_INIT(0);	/* nr >= 12 */
+static atomic_t c_tracked = ATOMIC_INIT(0);	/* 当前表内条目数（仅在 xr_lock 下修改） */
 
 static int xr_cnt_get(char *buf, const struct kernel_param *kp)
 {
 	return scnprintf(buf, PAGE_SIZE, "%d\n", atomic_read((atomic_t *)kp->arg));
 }
 
+/* 计数器只读；内核命令行也不允许写（parse_args 会直接调 ->set） */
+static int xr_cnt_set(const char *val, const struct kernel_param *kp)
+{
+	return -EPERM;
+}
+
 static const struct kernel_param_ops xr_cnt_ops = {
+	.set = xr_cnt_set,
 	.get = xr_cnt_get,
 };
 
-module_param_cb(cnt_get, &xr_cnt_ops, &c_get, 0444);
-module_param_cb(cnt_set7, &xr_cnt_ops, &c_set7, 0444);
-module_param_cb(cnt_set0, &xr_cnt_ops, &c_set0, 0444);
+module_param_cb(cnt_set, &xr_cnt_ops, &c_set, 0444);
+module_param_cb(cnt_rt_set, &xr_cnt_ops, &c_rt_set, 0444);
+module_param_cb(cnt_rt_clr, &xr_cnt_ops, &c_rt_clr, 0444);
+module_param_cb(cnt_rt_foreign, &xr_cnt_ops, &c_rt_foreign, 0444);
+module_param_cb(cnt_rt_err, &xr_cnt_ops, &c_rt_err, 0444);
+module_param_cb(cnt_rt_capped, &xr_cnt_ops, &c_rt_capped, 0444);
+module_param_cb(cnt_store_only, &xr_cnt_ops, &c_store_only, 0444);
 module_param_cb(cnt_reject, &xr_cnt_ops, &c_reject, 0444);
-module_param_cb(cnt_boost_set, &xr_cnt_ops, &c_boost_set, 0444);
-module_param_cb(cnt_boost_clr, &xr_cnt_ops, &c_boost_clr, 0444);
-module_param_cb(cnt_boost_foreign, &xr_cnt_ops, &c_boost_foreign, 0444);
-module_param_cb(cnt_freq_raise, &xr_cnt_ops, &c_freq_raise, 0444);
-module_param_cb(cnt_freq_release, &xr_cnt_ops, &c_freq_release, 0444);
-module_param_cb(cnt_slot_full, &xr_cnt_ops, &c_slot_full, 0444);
-module_param_cb(cnt_timeout, &xr_cnt_ops, &c_timeout, 0444);
-module_param_cb(cnt_held, &xr_cnt_ops, &held_cnt, 0444);
+module_param_cb(cnt_srch, &xr_cnt_ops, &c_srch, 0444);
+module_param_cb(cnt_full, &xr_cnt_ops, &c_full, 0444);
+module_param_cb(cnt_full_uid, &xr_cnt_ops, &c_full_uid, 0444);
+module_param_cb(cnt_get, &xr_cnt_ops, &c_get, 0444);
+module_param_cb(cnt_async, &xr_cnt_ops, &c_async, 0444);
+module_param_cb(cnt_other_ioctl, &xr_cnt_ops, &c_other, 0444);
+module_param_cb(cnt_erange, &xr_cnt_ops, &c_erange, 0444);
+module_param_cb(cnt_tracked, &xr_cnt_ops, &c_tracked, 0444);
 
-/* ------------------------------------------------------- per-tid slots
+module_param(debug, int, 0644);
+MODULE_PARM_DESC(debug, "1: ratelimited log line per nr7 call (default 0)");
+
+static int xr_rt_per_uid_set(const char *val, const struct kernel_param *kp)
+{
+	int v;
+	int ret;
+
+	ret = kstrtoint(val, 0, &v);
+	if (ret)
+		return ret;
+	v = clamp(v, XR_RT_PER_UID_MIN, XR_RT_PER_UID_MAX);
+	WRITE_ONCE(rt_per_uid_max, v);
+	return 0;
+}
+
+static const struct kernel_param_ops xr_rt_per_uid_ops = {
+	.set = xr_rt_per_uid_set,
+	.get = param_get_int,
+};
+module_param_cb(rt_per_uid_max, &xr_rt_per_uid_ops, &rt_per_uid_max, 0644);
+MODULE_PARM_DESC(rt_per_uid_max, "max driver-set RT threads per unprivileged uid, 1..64 (default 4)");
+
+/* ------------------------------------------------------------------------ */
+/* 跟踪表                                                                    */
+/* ------------------------------------------------------------------------ */
+
+/*
+ * 每条对应一个线程。用 struct pid（get_pid 持有引用）而不是 tid 数字做键：
+ * tid 数字会被复用，struct pid 不会——新线程拿到同一个数字时是另一个
+ * struct pid，因此旧条目不会误伤新线程。
  *
- * One slot per distinct target thread that currently has a request. We keep
- * a struct pid reference (NOT a task_struct reference): a struct pid never
- * pins the task, and pid_task() under rcu_read_lock() tells us whether the
- * thread is gone. The table is tiny and bounded (XR_SLOTS), so userspace
- * cannot make us accumulate state; duplicate SET_MIN(7) for the same tid
- * reuse the slot (de-dup), so the freq refcount cannot be inflated.
+ * own_rt 期间另外持有被设置 RT 的那个 task_struct 的引用（task）。恢复、
+ * 存活判断都针对这个 task，而不是 pid 当前映射到的 task。原因（S5，已对照
+ * 4.19 fs/exec.c:1165-1170 de_thread 核实）：非组长线程 T exec 时，T 改用
+ * 组长的 struct pid，T 原来的 struct pid 不再关联任何 task，而组长的 pid
+ * 改为指向 T。只按 pid 判断会出现两种错误：T 原条目被 GC 当作死线程丢弃，
+ * RT 遗留在 T 上；组长原条目会被当成 T 的条目。
+ *
+ * 配额（[加固]，报告 32 M1/S1）不维护单独的计数器，而是每次从表的当前状态
+ * 现算（线性扫描 1024 项，持锁）。这样计数与 own_rt/app_ent 状态天然一致，
+ * 在设置、复位、qos_rt 回写 0、线程退出回收、level 变化撤销、exec 遗留等
+ * 任何路径上都不会漂移。
+ *
+ * [适配] 官方把 qos 存在 task_struct 扩展字段（static_qos）里，随线程消亡；
+ * 4.19 没有 vendor 扩展字段，所以用外部表 + 周期回收来模拟同一生命周期。
  */
-#define XR_SLOTS 16
-#define XR_SLOTS_PER_TGID 4	/* one process cannot starve the others */
-
-struct xr_slot {
-	struct pid *pid;	/* NULL = free */
-	pid_t tgid;		/* owner process (target's tgid) */
-	u64 held_ns;		/* sched_clock() when the request became held */
-	u64 boost_exp_ns;	/* expiry we wrote to task->boost_expires */
-	bool held;		/* counted in held_cnt */
-	bool own_boost;		/* we wrote task->boost */
+struct xr_ent {
+	struct pid *pid;		/* PIDTYPE_PID；NULL 表示空槽 */
+	struct pid *tgid;		/* PIDTYPE_TGID，用于 nr8 按进程汇总 */
+	struct task_struct *task;	/* own_rt 时持有引用：被设 RT 的线程；否则 NULL */
+	kuid_t uid;			/* 新建条目时目标线程的 uid，用于配额 */
+	u32 qos;			/* 最近一次 nr7 写入的完整 qos_mask */
+	int saved_policy;		/* own_rt 时：设 RT 前的 policy（NORMAL/BATCH/IDLE） */
+	u8 saved_rof;			/* own_rt 时：设 RT 前的 sched_reset_on_fork */
+	u8 own_rt;			/* 1 = RT 是本驱动设置的 */
+	u8 rt_app;			/* own_rt 且由非特权调用者触发：计入 rt_per_uid_max */
+	u8 app_ent;			/* 条目由非特权调用者新建：计入 XR_ENT_PER_UID */
+	u8 async;			/* nr11 标志，只存储 */
 };
 
-static struct xr_slot slots[XR_SLOTS];
-static DEFINE_SPINLOCK(slot_lock);	/* never held across anything that sleeps */
+static struct xr_ent xr_tbl[XR_TBL_SIZE];	/* 静态数组，不占内核栈 */
+static DEFINE_MUTEX(xr_lock);			/* 保护 xr_tbl；只在进程上下文使用 */
 
-static struct workqueue_struct *xr_wq;
-static struct delayed_work xr_dw;
-static bool xr_stopping;
+static void xr_gc_fn(struct work_struct *work);
+static DECLARE_DELAYED_WORK(xr_gc_work, xr_gc_fn);
 
-/* --------------------------------------------------- per-task boost I/O
- * Called with rcu_read_lock() held (task cannot be freed) and slot_lock held.
- * Write order per doc 19 sec.1.4: expires, then period, then boost; clear in
- * reverse. per_task_boost() (kernel/sched/fair.c:3249) is lockless and lazy.
- */
-static u64 boost_write(struct task_struct *t, u32 ms)
+static bool xr_uid_privileged(kuid_t u)
 {
-	u64 period = (u64)ms * NSEC_PER_MSEC;
-	u64 exp = sched_clock() + period;
-
-	WRITE_ONCE(t->boost_expires, exp);
-	smp_wmb();
-	WRITE_ONCE(t->boost_period, period);
-	smp_wmb();
-	WRITE_ONCE(t->boost, TASK_BOOST_ON_MID);
-	return exp;
+	return uid_eq(u, KUIDT_INIT(AID_ROOT)) || uid_eq(u, KUIDT_INIT(AID_SYSTEM));
 }
 
-static void boost_clear(struct task_struct *t)
-{
-	if (READ_ONCE(t->boost) != TASK_BOOST_ON_MID)
-		return;		/* somebody else changed it: do not touch */
-	WRITE_ONCE(t->boost, 0);
-	smp_wmb();
-	WRITE_ONCE(t->boost_period, 0);
-	smp_wmb();
-	WRITE_ONCE(t->boost_expires, 0);
-	atomic_inc(&c_boost_clr);
-}
-
-static struct xr_slot *slot_find(struct pid *pid)
+/* 调用方持有 xr_lock */
+static struct xr_ent *xr_ent_find(struct pid *pid)
 {
 	int i;
 
-	for (i = 0; i < XR_SLOTS; i++)
-		if (slots[i].pid == pid)
-			return &slots[i];
+	for (i = 0; i < XR_TBL_SIZE; i++)
+		if (xr_tbl[i].pid == pid)
+			return &xr_tbl[i];
 	return NULL;
 }
 
-static struct xr_slot *slot_alloc(void)
+/* 调用方持有 xr_lock：该 uid 名下由非特权调用者新建的条目数 */
+static int xr_app_ent_count(kuid_t u)
 {
 	int i;
+	int n = 0;
 
-	for (i = 0; i < XR_SLOTS; i++)
-		if (!slots[i].pid)
-			return &slots[i];
-	return NULL;
-}
-
-/* slot_lock held. */
-static int slots_of_tgid(pid_t tgid)
-{
-	int i, n = 0;
-
-	for (i = 0; i < XR_SLOTS; i++)
-		if (slots[i].pid && slots[i].tgid == tgid)
+	for (i = 0; i < XR_TBL_SIZE; i++)
+		if (xr_tbl[i].pid && xr_tbl[i].app_ent && uid_eq(xr_tbl[i].uid, u))
 			n++;
 	return n;
 }
 
-/* slot_lock + rcu_read_lock held. pid to be put_pid()'d by caller after unlock. */
-static void slot_drop(struct xr_slot *s, struct pid **put, int *np)
+/* 调用方持有 xr_lock：该 uid 名下由非特权调用者触发的本驱动 RT 线程数 */
+static int xr_app_rt_count(kuid_t u)
 {
-	if (s->held)
-		atomic_dec(&held_cnt);
-	put[(*np)++] = s->pid;
-	s->pid = NULL;
-	s->tgid = 0;
-	s->held = false;
-	s->own_boost = false;
-	s->held_ns = 0;
-	s->boost_exp_ns = 0;
+	int i;
+	int n = 0;
+
+	for (i = 0; i < XR_TBL_SIZE; i++)
+		if (xr_tbl[i].pid && xr_tbl[i].own_rt && xr_tbl[i].rt_app &&
+		    uid_eq(xr_tbl[i].uid, u))
+			n++;
+	return n;
 }
 
-static inline unsigned int clamp_u(int v, int lo, int hi)
+/*
+ * 调用方持有 xr_lock。成功时接管 *pid、*tgid 两个引用（置 NULL 表示已接管），
+ * 返回 0；失败返回 -ENOSPC，引用仍归调用方。
+ * app=true 表示调用者非特权，此时受 XR_ENT_PER_UID 配额约束（S1）。
+ */
+static int xr_ent_alloc(struct pid **pid, struct pid **tgid, kuid_t uid,
+			bool app, struct xr_ent **out)
 {
-	return v < lo ? lo : (v > hi ? hi : v);
+	int i;
+	struct xr_ent *e;
+
+	if (app && xr_app_ent_count(uid) >= XR_ENT_PER_UID) {
+		atomic_inc(&c_full_uid);
+		return -ENOSPC;
+	}
+
+	for (i = 0; i < XR_TBL_SIZE; i++) {
+		e = &xr_tbl[i];
+		if (e->pid)
+			continue;
+		memset(e, 0, sizeof(*e));
+		e->pid = *pid;
+		e->tgid = *tgid;
+		e->uid = uid;
+		e->app_ent = app;
+		*pid = NULL;
+		*tgid = NULL;
+		atomic_inc(&c_tracked);
+		/* 已在排队则不变；表非空期间 GC 会自行续期 */
+		schedule_delayed_work(&xr_gc_work, XR_GC_PERIOD);
+		*out = e;
+		return 0;
+	}
+	atomic_inc(&c_full);
+	return -ENOSPC;
 }
 
-/* slot_lock + rcu_read_lock held. Drops dead threads, force-releases stuck
- * requests (max_ms), reaps expired boost-only slots.
- * @now MUST be sampled inside slot_lock (so it is never older than any
- * held_ns / boost_exp_ns written under the lock); comparisons are signed
- * anyway so a stale value can only delay, never fake, an expiry. */
-static void reap_locked(u64 now, struct pid **put, int *np)
+/* ------------------------------------------------------------------------ */
+/* 调度动作（只在持 xr_lock、不持任何自旋锁的进程上下文调用）                */
+/* ------------------------------------------------------------------------ */
+
+static bool xr_policy_is_rt_or_dl(int policy)
 {
-	u64 max_ns = (u64)clamp_u(max_ms, 10, 5000) * NSEC_PER_MSEC;
+	return policy == SCHED_FIFO || policy == SCHED_RR ||
+	       policy == SCHED_DEADLINE;
+}
+
+/* 线程仍是本驱动设置时的状态：RR + rt_priority 1 + reset_on_fork（S4） */
+static bool xr_task_still_ours(struct task_struct *p)
+{
+	return READ_ONCE(p->policy) == SCHED_RR &&
+	       READ_ONCE(p->rt_priority) == XR_RT_PRIO &&
+	       p->sched_reset_on_fork;
+}
+
+static bool xr_task_gone(struct task_struct *p)
+{
+	return READ_ONCE(p->exit_state) || (READ_ONCE(p->flags) & PF_EXITING);
+}
+
+/*
+ * 撤销 own_rt 记录；若线程还活着且仍是本驱动设的状态，就恢复原 policy。
+ * [官方] xr_qs restore_qos_sched：恢复保存的 policy/prio。
+ * [保守] 只恢复本驱动设置过的线程（e->task）；若当前已不是
+ *   "SCHED_RR + rt_priority 1 + reset_on_fork"，说明之后有别人改过它，不动。
+ * 这是清除 own_rt 的唯一入口（xr_ent_free 也经由这里），保证 task 引用与
+ * own_rt 同进同出。
+ */
+static void xr_restore(struct xr_ent *e)
+{
+	struct sched_param sp = { .sched_priority = 0 };
+	struct task_struct *p = e->task;
+	int policy;
+
+	if (!e->own_rt)
+		return;
+	atomic_inc(&c_rt_clr);
+
+	if (p && !xr_task_gone(p)) {
+		if (xr_task_still_ours(p)) {
+			policy = e->saved_policy;
+			if (e->saved_rof)
+				policy |= SCHED_RESET_ON_FORK;
+			if (sched_setscheduler_nocheck(p, policy, &sp))
+				atomic_inc(&c_rt_err);
+		} else {
+			atomic_inc(&c_rt_foreign);
+		}
+	}
+
+	e->own_rt = 0;
+	e->rt_app = 0;
+	e->task = NULL;
+	if (p)
+		put_task_struct(p);
+}
+
+/*
+ * [官方] xr_qs qos_set_callback：level 9/7/8/10 + RT。
+ *   第一次时保存原 policy/prio，设 SCHED_RR|SCHED_RESET_ON_FORK，
+ *   rt_priority = 1；只在"比当前更高"时才设（目标原本就是 RT 时不降不改）。
+ * [保守] 目标当前已是 FIFO/RR/DEADLINE 且不是本驱动设的：完全不动。
+ * [适配] nice 保留：4.19 的 _sched_setscheduler() 用 PRIO_TO_NICE(static_prio)
+ *   填 sched_nice，__setscheduler_params() 只在 fair_policy 时写 static_prio
+ *   （kernel/sched/core.c:5329-5346、5005-5027 已核对）。nocheck 版本 user=false，
+ *   不受 RLIMIT_RTPRIO / RT_GROUP_SCHED 约束。
+ * [加固] app=true（调用者非特权）时受 rt_per_uid_max 约束，超限只存储（M1）。
+ */
+static int xr_apply_rt(struct xr_ent *e, struct task_struct *p, bool app)
+{
+	struct sched_param sp = { .sched_priority = XR_RT_PRIO };
+	int policy;
+	int ret;
+
+	if (e->own_rt) {
+		/* 幂等：仍是本驱动设在这个线程上的 RT */
+		if (e->task == p && xr_task_still_ours(p))
+			return 0;
+		/*
+		 * S3：被别人改过（例如框架把它改回 NORMAL），或 S5：pid 已因 exec
+		 * 换成另一个 task。先撤销旧记录（必要时恢复旧 task），再按当前状态
+		 * 重新判定。
+		 */
+		xr_restore(e);
+	}
+
+	policy = READ_ONCE(p->policy);
+	if (xr_policy_is_rt_or_dl(policy)) {
+		atomic_inc(&c_rt_foreign);
+		return 0;
+	}
+
+	if (app && xr_app_rt_count(e->uid) >= READ_ONCE(rt_per_uid_max)) {
+		atomic_inc(&c_rt_capped);
+		return 0;
+	}
+
+	e->saved_policy = policy;
+	e->saved_rof = p->sched_reset_on_fork;
+
+	ret = sched_setscheduler_nocheck(p, SCHED_RR | SCHED_RESET_ON_FORK, &sp);
+	if (ret) {
+		atomic_inc(&c_rt_err);
+		return ret;
+	}
+	get_task_struct(p);
+	e->task = p;
+	e->own_rt = 1;
+	e->rt_app = app;
+	atomic_inc(&c_rt_set);
+	return 0;
+}
+
+/* 调用方持有 xr_lock；不恢复调度（需要恢复的调用方先调 xr_restore） */
+static void xr_ent_free(struct xr_ent *e)
+{
+	if (e->own_rt) {
+		/* 防御：正常路径不会走到这里；只放引用，不改调度 */
+		put_task_struct(e->task);
+		atomic_inc(&c_rt_clr);
+	}
+	put_pid(e->pid);
+	put_pid(e->tgid);
+	memset(e, 0, sizeof(*e));
+	atomic_dec(&c_tracked);
+}
+
+/* 把所有 own_rt 线程恢复；drop=true 时顺带清空整张表（exit 用） */
+static void xr_restore_all(bool drop)
+{
+	struct xr_ent *e;
 	int i;
 
-	for (i = 0; i < XR_SLOTS; i++) {
-		struct xr_slot *s = &slots[i];
-		struct task_struct *t;
-
-		if (!s->pid)
+	mutex_lock(&xr_lock);
+	for (i = 0; i < XR_TBL_SIZE; i++) {
+		e = &xr_tbl[i];
+		if (!e->pid)
 			continue;
-		t = pid_task(s->pid, PIDTYPE_PID);
-		if (!t) {		/* thread exited: nothing to undo */
-			slot_drop(s, put, np);
-			continue;
-		}
-		if (s->held && (s64)(now - s->held_ns) >= (s64)max_ns) {
-			s->held = false;
-			atomic_dec(&held_cnt);
-			atomic_inc(&c_timeout);
-		}
-		if (!s->held) {
-			if (!s->own_boost) {
-				slot_drop(s, put, np);
-			} else if ((s64)(now - s->boost_exp_ns) > 0) {
-				boost_clear(t);	/* no-op if kernel already expired it */
-				slot_drop(s, put, np);
-			}
-		}
+		xr_restore(e);
+		if (drop)
+			xr_ent_free(e);
 	}
+	mutex_unlock(&xr_lock);
 }
 
-static inline void put_pids(struct pid **put, int np)
-{
-	while (np-- > 0)
-		put_pid(put[np]);
-}
-
-/* ------------------------------------------------- frequency floor path */
-
-static unsigned int xr_min_khz;		/* read by the notifier */
-static int xr_min_cpu = -1;		/* read by the notifier */
-
-/* worker-only state (f_applied is also read locklessly by the ioctl path
- * to decide whether a kick is useful: benign race, worst case one extra
- * or one missing kick that the next edge / re-arm covers) */
-static bool f_applied;
-static int f_cpu;
-static int f_khz;
-static struct cpumask f_mask;	/* related_cpus of the policy we raised */
+/* ------------------------------------------------------------------------ */
+/* 周期回收                                                                  */
+/* ------------------------------------------------------------------------ */
 
 /*
- * cpufreq_update_policy(cpu) silently does nothing when @cpu is offline
- * (cpufreq_cpu_get -> cpufreq_cpu_get_raw needs cpu in policy->cpus,
- * cpufreq.c:195-200 / :2359-2363), so call it on any online CPU of the
- * policy. Same lock order as cpu_cooling.c:446-447 (hotplug read lock ->
- * policy->rwsem). If the whole policy is offline, cpufreq_online() re-runs
- * the notifiers when it comes back (cpufreq_init_policy), which picks up
- * whatever xr_min_khz says at that moment.
+ * [适配] 官方 qos 存在 task_struct 里，线程退出即消失；这里每 5 秒扫一次：
+ *   - own_rt 且 pid 当前映射的 task 不再是我们设 RT 的那个 task（线程已死，
+ *     或因 exec 换了 pid，S5）：xr_restore。死线程只放引用；exec 后仍存活
+ *     的线程若仍是本驱动设的状态，则恢复原 policy，不让 RT 遗留。
+ *   - pid 已无 task：释放条目。
+ * 表空时不再重排，下一次新增条目时由 xr_ent_alloc 重新排队。
  */
-static void xr_update_policy_mask(const struct cpumask *mask)
+static void xr_gc_fn(struct work_struct *work)
 {
-	unsigned int c;
+	struct xr_ent *e;
+	struct task_struct *cur;
+	bool more;
+	int i;
 
-	get_online_cpus();
-	c = cpumask_any_and(mask, cpu_online_mask);
-	if (c < nr_cpu_ids)
-		cpufreq_update_policy(c);
-	put_online_cpus();
-}
-
-/*
- * Runs inside cpufreq_set_policy() with policy->rwsem held for write. Must
- * not call any cpufreq API (would deadlock) and must not sleep long.
- * We only ever RAISE policy->min, and never above policy->max, so unlike a
- * naive cpufreq_verify_within_limits(policy, min, UINT_MAX) we cannot lift a
- * user/thermal max cap (that helper also bumps max up to min).
- */
-static int xr_policy_notify(struct notifier_block *nb, unsigned long event, void *data)
-{
-	struct cpufreq_policy *policy = data;
-	unsigned int khz = READ_ONCE(xr_min_khz);
-	int cpu;
-
-	smp_rmb();	/* pairs with smp_wmb() in freq_apply(): cpu before khz */
-	cpu = READ_ONCE(xr_min_cpu);
-
-	if (event != CPUFREQ_ADJUST || !khz || cpu < 0)
-		return NOTIFY_DONE;
-	if (!cpumask_test_cpu(cpu, policy->related_cpus))
-		return NOTIFY_DONE;
-	if (khz > policy->max)
-		khz = policy->max;
-	if (policy->min < khz)
-		policy->min = khz;
-	return NOTIFY_OK;
-}
-
-static struct notifier_block xr_nb = {
-	.notifier_call = xr_policy_notify,
-};
-static bool xr_nb_registered;
-
-/* Worker (process) context only. */
-static void freq_apply(bool on)
-{
-	int cpu = READ_ONCE(cluster_cpu);
-	int khz = READ_ONCE(freq_khz);
-
-	if (f_applied && (!on || cpu != f_cpu || khz != f_khz)) {
-		WRITE_ONCE(xr_min_khz, 0);
-		xr_update_policy_mask(&f_mask);
-		WRITE_ONCE(f_applied, false);
-		atomic_inc(&c_freq_release);
-	}
-	if (on && !f_applied) {
-		struct cpufreq_policy *p;
-
-		if (cpu < 0 || cpu >= NR_CPUS || !cpu_possible(cpu) ||
-		    khz <= 0 || khz > 10000000)
-			return;		/* bad parameters: stay released */
-		p = cpufreq_cpu_get(cpu);	/* NULL if cpu offline / no policy */
-		if (!p)
-			return;		/* stay released; retried on next kick */
-		cpumask_copy(&f_mask, p->related_cpus);
-		cpufreq_cpu_put(p);
-		WRITE_ONCE(xr_min_cpu, cpu);
-		smp_wmb();
-		WRITE_ONCE(xr_min_khz, khz);
-		xr_update_policy_mask(&f_mask);
-		f_cpu = cpu;
-		f_khz = khz;
-		WRITE_ONCE(f_applied, true);
-		atomic_inc(&c_freq_raise);
-	}
-}
-
-static void xr_freq_workfn(struct work_struct *w)
-{
-	struct pid *put[XR_SLOTS + 1];
-	u64 max_ns = (u64)clamp_u(max_ms, 10, 5000) * NSEC_PER_MSEC;
-	u64 now, next = U64_MAX;
-	int np = 0, cnt, i;
-	bool want;
-
-	if (READ_ONCE(xr_stopping))
-		return;
-
-	rcu_read_lock();
-	spin_lock(&slot_lock);
-	now = sched_clock();	/* inside the lock: never older than any held_ns */
-	reap_locked(now, put, &np);
-	cnt = atomic_read(&held_cnt);
-	for (i = 0; i < XR_SLOTS; i++) {
-		u64 dl;
-
-		if (!slots[i].pid)
+	mutex_lock(&xr_lock);
+	for (i = 0; i < XR_TBL_SIZE; i++) {
+		e = &xr_tbl[i];
+		if (!e->pid)
 			continue;
-		if (slots[i].held)
-			dl = slots[i].held_ns + max_ns;
-		else if (slots[i].own_boost)
-			dl = slots[i].boost_exp_ns;
-		else
-			continue;
-		next = min(next, (s64)(dl - now) > 0 ? dl - now : 0ULL);
+		rcu_read_lock();
+		cur = pid_task(e->pid, PIDTYPE_PID);	/* 只做指针比较，不解引用 */
+		rcu_read_unlock();
+		if (e->own_rt && (cur != e->task || xr_task_gone(e->task)))
+			xr_restore(e);
+		if (!cur)
+			xr_ent_free(e);
 	}
-	spin_unlock(&slot_lock);
-	rcu_read_unlock();
-	put_pids(put, np);
+	more = atomic_read(&c_tracked) > 0;
+	mutex_unlock(&xr_lock);
 
-	want = READ_ONCE(act_freq) && cnt > 0;
-	freq_apply(want);
-
-	/* Re-arm whenever any slot still needs reaping (held timeout or own
-	 * boost expiry), independent of act_freq. queue (not mod) so we never
-	 * clobber a timer an ioctl edge has just armed. */
-	if (next != U64_MAX && !READ_ONCE(xr_stopping))
-		queue_delayed_work(xr_wq, &xr_dw,
-				   msecs_to_jiffies(div_u64(next, NSEC_PER_MSEC) + 1));
+	if (more)
+		schedule_delayed_work(&xr_gc_work, XR_GC_PERIOD);
 }
 
-static inline void xr_kick(unsigned int delay_ms)
+/* ------------------------------------------------------------------------ */
+/* qos_rt 开关                                                                */
+/* ------------------------------------------------------------------------ */
+
+static int xr_qos_rt_set(const char *val, const struct kernel_param *kp)
 {
-	if (!READ_ONCE(xr_stopping))
-		mod_delayed_work(xr_wq, &xr_dw, msecs_to_jiffies(delay_ms));
-}
+	int v;
+	int ret;
 
-/* Arm the reaper only if nothing is pending: never postpones an earlier
- * timer (edge kick or the worker's own earliest-deadline re-arm). */
-static inline void xr_arm_reaper(unsigned int delay_ms)
-{
-	if (!READ_ONCE(xr_stopping))
-		queue_delayed_work(xr_wq, &xr_dw, msecs_to_jiffies(delay_ms));
-}
+	ret = kstrtoint(val, 0, &v);
+	if (ret)
+		return ret;
+	if (v != 0 && v != 1)
+		return -EINVAL;
 
-/* ------------------------------------------------------------- SET_MIN */
-
-static long xr_set_min(u32 tid, u32 val)
-{
-	struct pid *put[XR_SLOTS + 1];
-	struct pid *pid;
-	struct task_struct *t;
-	struct xr_slot *s;
-	bool consumed = false, rose = false, fell = false;
-	int np = 0, old;
-	long ret = 0;
-	u64 now;
-
-	if ((int)tid <= 0)
-		return -ESRCH;
-
-	/* find_get_pid(): EXPORT_SYMBOL_GPL; find_task_by_vpid() is NOT exported */
-	pid = find_get_pid(tid);
-
-	rcu_read_lock();
-	t = pid ? pid_task(pid, PIDTYPE_PID) : NULL;
-	if (!t) {
-		if (val == XR_FBT_VAL_END) {
-			/* thread already gone: release whatever it left behind */
-			spin_lock(&slot_lock);
-			now = sched_clock();
-			old = atomic_read(&held_cnt);
-			reap_locked(now, put, &np);
-			fell = old > 0 && atomic_read(&held_cnt) == 0;
-			spin_unlock(&slot_lock);
-		}
-		ret = -ESRCH;
-		goto out;
-	}
-	/* caller is the watchdog thread, not the target: compare tgids */
-	if (!allow_cross && t->tgid != current->tgid) {
-		ret = -EPERM;
-		goto out;
-	}
-
-	spin_lock(&slot_lock);
-	now = sched_clock();	/* inside the lock, see reap_locked() */
-	s = slot_find(pid);
-
-	if (val == XR_FBT_VAL_BEGIN) {
-		if (!READ_ONCE(act_sched) && !READ_ONCE(act_freq) && !s)
-			goto unlock;	/* v0 shell: no state at all */
-		if (!s) {
-			/* per-process quota: one tgid cannot fill the table */
-			if (slots_of_tgid(t->tgid) >= XR_SLOTS_PER_TGID) {
-				reap_locked(now, put, &np);
-				if (slots_of_tgid(t->tgid) >= XR_SLOTS_PER_TGID) {
-					atomic_inc(&c_slot_full);
-					ret = -EBUSY;
-					goto unlock;
-				}
-			}
-			s = slot_alloc();
-			if (!s) {
-				reap_locked(now, put, &np);
-				s = slot_alloc();
-			}
-			if (!s) {
-				atomic_inc(&c_slot_full);
-				ret = -EBUSY;
-				goto unlock;
-			}
-			s->pid = pid;		/* slot takes over our reference */
-			s->tgid = t->tgid;
-			consumed = true;
-			s->held = false;
-			s->own_boost = false;
-		}
-		if (!s->held) {
-			s->held = true;
-			s->held_ns = now;
-			rose = atomic_inc_return(&held_cnt) == 1;
-		}
-		if (READ_ONCE(act_sched)) {
-			int b = READ_ONCE(t->boost);
-
-			if (b == 0 || (s->own_boost && b == TASK_BOOST_ON_MID)) {
-				s->boost_exp_ns = boost_write(t, clamp_u(boost_ms, 1, 1000));
-				s->own_boost = true;
-				atomic_inc(&c_boost_set);
-			} else {
-				atomic_inc(&c_boost_foreign);
-			}
-		}
-	} else { /* XR_FBT_VAL_END */
-		if (!s)
-			goto unlock;	/* nothing recorded: idempotent success */
-		if (s->held) {
-			s->held = false;
-			fell = atomic_dec_return(&held_cnt) == 0;
-		}
-		if (s->own_boost) {
-			int keep = clamp_u(boost_keep_ms, 0, 200);
-
-			if (keep && READ_ONCE(t->boost) == TASK_BOOST_ON_MID) {
-				s->boost_exp_ns = boost_write(t, keep);
-			} else {
-				boost_clear(t);
-				slot_drop(s, put, &np);
-			}
-		} else {
-			slot_drop(s, put, &np);
-		}
-	}
-unlock:
-	spin_unlock(&slot_lock);
-out:
-	rcu_read_unlock();
-	if (pid && !consumed)
-		put_pid(pid);
-	put_pids(put, np);
-
+	WRITE_ONCE(qos_rt, v);
 	/*
-	 * Frequency work: on 0->1 / 1->0 edges (coalesced by mod_delayed_work),
-	 * plus on any BEGIN while act_freq is on but no floor is applied yet
-	 * (covers a held_cnt that was already >0 when act_freq got switched on,
-	 * and a raise skipped because cluster_cpu was offline).
-	 * Release only when act_freq is on or a floor is actually applied.
-	 * Otherwise (sched-only mode) a newly created slot arms the reaper;
-	 * the worker then re-arms itself by the earliest slot deadline.
+	 * 关闭时立即回滚。ioctl 在 xr_lock 内读取 qos_rt，这里先写值再取锁，
+	 * 所以 restore_all 之后不会再有新的 RT 被设上。
+	 * 命令行参数在 init 之前解析，那时表必为空，跳过。
 	 */
-	if (READ_ONCE(act_freq) &&
-	    (rose || (val == XR_FBT_VAL_BEGIN && !READ_ONCE(f_applied))))
-		xr_kick(0);
-	else if (fell && (READ_ONCE(act_freq) || READ_ONCE(f_applied)))
-		xr_kick(clamp_u(hold_ms, 0, 200));
-	else if (consumed && !READ_ONCE(act_freq))
-		xr_arm_reaper(clamp_u(max_ms, 10, 5000));
+	if (!v && READ_ONCE(xr_inited))
+		xr_restore_all(false);
+	return 0;
+}
+
+static const struct kernel_param_ops xr_qos_rt_ops = {
+	.set = xr_qos_rt_set,
+	.get = param_get_int,
+};
+module_param_cb(qos_rt, &xr_qos_rt_ops, &qos_rt, 0644);
+MODULE_PARM_DESC(qos_rt, "1: apply SCHED_RR prio 1 for nr7 level 7..10 + RT; 0: store only (default 0)");
+
+/* ------------------------------------------------------------------------ */
+/* 目标解析与权限                                                            */
+/* ------------------------------------------------------------------------ */
+
+/*
+ * [官方] tid 按调用者的 pid 命名空间解析（find_task_by_vpid）。
+ * rcu_read_lock 只包住查找与 get_task_struct。
+ */
+static struct task_struct *xr_find_get_task(pid_t nr)
+{
+	struct task_struct *p;
+
+	rcu_read_lock();
+	p = find_task_by_vpid(nr);
+	if (p)
+		get_task_struct(p);
+	rcu_read_unlock();
+	return p;
+}
+
+/*
+ * [官方] __qi_set_task_qos 0x654–0x694：调用者 uid 为 0 或 1000，或与目标
+ * 线程同 uid，否则 -EINVAL。比较的是 cred->uid（报告 31 §6.4、§7-4），
+ * 所以这里用真实 uid（current_uid / task_uid）。
+ * [适配] 用 kuid_t + uid_eq 比较，不直接比整数。
+ */
+static bool xr_caller_may(struct task_struct *p)
+{
+	kuid_t me = current_uid();
+
+	if (xr_uid_privileged(me))
+		return true;
+	return uid_eq(me, task_uid(p));
+}
+
+/*
+ * 解析 tid 并做官方顺序的检查：tid<1 -> 找不到 -> cred -> 已退出。
+ * [加固] 另外拒绝内核线程（PF_KTHREAD，S6）：用户态没有合法调用方以
+ * 内核线程为目标。
+ * [官方] 这几种情况官方都返回 -EINVAL（报告 31 §3.2），本驱动一致；
+ * 计数器分开记，便于诊断。成功时 *out 持有 task 引用。
+ */
+static int xr_resolve(pid_t tid, struct task_struct **out)
+{
+	struct task_struct *p;
+
+	if (tid < 1) {
+		atomic_inc(&c_reject);
+		return -EINVAL;
+	}
+	p = xr_find_get_task(tid);
+	if (!p) {
+		atomic_inc(&c_srch);
+		return -EINVAL;
+	}
+	if ((p->flags & PF_KTHREAD) || !xr_caller_may(p) ||
+	    (p->flags & PF_EXITING)) {
+		put_task_struct(p);
+		atomic_inc(&c_reject);
+		return -EINVAL;
+	}
+	*out = p;
+	return 0;
+}
+
+/* ------------------------------------------------------------------------ */
+/* nr7 SET_TID_QOS_EXT                                                       */
+/* ------------------------------------------------------------------------ */
+
+/*
+ * [官方] qi_set_qos -> __qi_set_task_qos -> qievent -> xr_qs：
+ *   1. 存储完整 qos_mask（值没变时官方直接返回 0；本驱动的调度动作是幂等的，
+ *      所以不单独短路——这样 qos_rt 由 0 改 1 后再次下发同值也能生效。
+ *      后果：一个线程第一次因已是别人的 RT 而跳过，之后它降回 NORMAL，
+ *      再收到同值时本驱动会给它设 RT，而官方不会）。
+ *   2. level 0 -> RESET：restore_qos_sched。
+ *   3. level 7..10 + RT -> RR rt_priority 1。
+ *   4. UPDATE 到不需要 RT 的值（level<=6，或 schedType!=1）-> restore。
+ *      [保守] 9/RT -> 6/VIP 官方是否先撤 RT 不明；这里一律撤销本驱动的 RT。
+ *   5. level 1..6、VIP、schedType 0/3：只存储。
+ * [官方] 内核侧只拒绝 level>=11；level 1/2、schedType 3 由库拒绝、内核接受。
+ */
+static long xr_set_tid_qos(void __user *uarg)
+{
+	struct xr_qos_req req = { 0, 0 };	/* out_log 在拷贝失败时也会读 */
+	struct task_struct *p = NULL;
+	struct pid *pid = NULL;
+	struct pid *tgid = NULL;
+	struct xr_ent *e;
+	kuid_t tuid;
+	u32 lvl;
+	bool want_rt;
+	bool app;
+	long ret;
+
+	atomic_inc(&c_set);
+
+	if (copy_from_user(&req, uarg, sizeof(req))) {
+		atomic_inc(&c_reject);
+		ret = -EFAULT;
+		goto out_log;
+	}
+
+	lvl = QOS_LVL(req.qos);
+	if (lvl >= QOS_LVL_LIMIT) {
+		atomic_inc(&c_reject);
+		ret = -EINVAL;
+		goto out_log;
+	}
+
+	ret = xr_resolve(req.tid, &p);
+	if (ret)
+		goto out_log;
+
+	pid = get_task_pid(p, PIDTYPE_PID);
+	tgid = get_task_pid(p, PIDTYPE_TGID);
+	if (!pid || !tgid) {		/* 已 detach：等同"task 已死" */
+		atomic_inc(&c_reject);
+		ret = -EINVAL;
+		goto out_put;
+	}
+
+	want_rt = QOS_SCHED(req.qos) == QOS_SCHED_RT && lvl >= 7 && lvl <= 10;
+	app = !xr_uid_privileged(current_uid());
+	tuid = task_uid(p);
+
+	mutex_lock(&xr_lock);
+	e = xr_ent_find(pid);
+
+	if (lvl == 0) {
+		/* RESET：从不分配条目，表满、配额满都不影响复位 */
+		ret = 0;
+		if (!e) {
+			atomic_inc(&c_store_only);
+			goto out_unlock;
+		}
+		if (e->own_rt)
+			xr_restore(e);
+		else
+			atomic_inc(&c_store_only);
+		e->qos = req.qos;	/* 低 4 位为 0；flags 位原样保留 */
+		if (!e->qos && !e->async)
+			xr_ent_free(e);
+		goto out_unlock;
+	}
+
+	if (!e) {
+		ret = xr_ent_alloc(&pid, &tgid, tuid, app, &e);
+		if (ret)
+			goto out_unlock;
+	}
+	e->qos = req.qos;
+
+	if (want_rt && READ_ONCE(qos_rt)) {
+		ret = xr_apply_rt(e, p, app);
+	} else if (e->own_rt && !want_rt) {
+		xr_restore(e);
+		ret = 0;
+	} else {
+		atomic_inc(&c_store_only);
+		ret = 0;
+	}
+
+out_unlock:
+	mutex_unlock(&xr_lock);
+out_put:
+	put_pid(pid);		/* 已被表接管时为 NULL，put_pid(NULL) 安全 */
+	put_pid(tgid);
+	put_task_struct(p);
+out_log:
+	if (READ_ONCE(debug))
+		pr_info_ratelimited("nr7 caller=%d tid=%d qos=0x%x ret=%ld rt=%d\n",
+				    task_pid_nr(current), req.tid, req.qos, ret,
+				    READ_ONCE(qos_rt));
 	return ret;
 }
 
-/* --------------------------------------------------------------- ioctl */
+/* ------------------------------------------------------------------------ */
+/* nr8 GET_PID_QOS / nr9 GET_TID_QOS                                         */
+/* ------------------------------------------------------------------------ */
 
-static long xr_fbt_do_ioctl(struct file *f, unsigned int cmd, void __user *argp)
+/*
+ * [官方] qi_get_qos_by_tid：读回线程的 qos_mask，没有则 0。
+ * [官方] qi_get_qos_by_pid：pid 须为组长，否则 -EINVAL；返回进程级最大值。
+ * [保守] 官方"进程级最大 level"的具体比较方式未逆向：这里按 level（低 4 位）
+ *   取最大，level 相同再按整个 mask 数值取大，返回该线程的完整 mask。
+ * [保守] 官方 get 是否做 uid 校验未逆向；这里与 nr7 相同。
+ * 出参写回整个 8 字节结构，tid 字段保持调用方传入值。
+ */
+static long xr_get_qos(void __user *uarg, bool by_pid)
 {
-	struct xr_fbt_req r;
+	struct xr_qos_req req;
+	struct task_struct *p = NULL;
+	struct pid *key;
+	struct xr_ent *e;
+	struct xr_ent *best = NULL;
+	u32 out = 0;
+	bool alive;
+	int i;
 	long ret;
 
-	if (cmd != XR_FBT_IOCTL) {
-		atomic_inc(&c_reject);
-		return -ENOTTY;
-	}
-	if (copy_from_user(&r, argp, sizeof(r))) {
+	atomic_inc(&c_get);
+
+	if (copy_from_user(&req, uarg, sizeof(req))) {
 		atomic_inc(&c_reject);
 		return -EFAULT;
 	}
-	/* r.pad is ignored on purpose */
 
-	switch (r.op) {
-	case XR_FBT_OP_GET_SUPPORT:
-		atomic_inc(&c_get);
-		if (!r.out || put_user(1u, (u32 __user *)u64_to_user_ptr(r.out))) {
-			atomic_inc(&c_reject);
-			return -EFAULT;
-		}
-		return 0;
+	ret = xr_resolve(req.tid, &p);
+	if (ret)
+		return ret;
 
-	case XR_FBT_OP_SET_MIN:
-		/* r.out is NOT accessed here (userspace passes NULL) */
-		if (r.val != XR_FBT_VAL_BEGIN && r.val != XR_FBT_VAL_END) {
-			atomic_inc(&c_reject);
-			return -EINVAL;
-		}
-		if (r.val == XR_FBT_VAL_BEGIN)
-			atomic_inc(&c_set7);
-		else
-			atomic_inc(&c_set0);
-		if (READ_ONCE(debug))
-			pr_info_ratelimited("SET_MIN tid=%u val=%u caller=%d/%d sched=%d freq=%d\n",
-					    r.tid, r.val, current->tgid, current->pid,
-					    READ_ONCE(act_sched), READ_ONCE(act_freq));
-		ret = xr_set_min(r.tid, r.val);
-		if (ret < 0)
-			atomic_inc(&c_reject);
-		return ret < 0 ? ret : 0;
-
-	default:
+	if (by_pid && !thread_group_leader(p)) {
+		put_task_struct(p);
 		atomic_inc(&c_reject);
 		return -EINVAL;
+	}
+
+	/* 组长的 PIDTYPE_PID 就是其线程组各线程的 PIDTYPE_TGID */
+	key = get_task_pid(p, PIDTYPE_PID);
+	put_task_struct(p);
+	if (!key) {
+		atomic_inc(&c_reject);
+		return -EINVAL;
+	}
+
+	mutex_lock(&xr_lock);
+	if (!by_pid) {
+		e = xr_ent_find(key);
+		if (e)
+			out = e->qos;
+	} else {
+		for (i = 0; i < XR_TBL_SIZE; i++) {
+			e = &xr_tbl[i];
+			if (!e->pid || e->tgid != key)
+				continue;
+			rcu_read_lock();
+			alive = pid_task(e->pid, PIDTYPE_PID) != NULL;
+			rcu_read_unlock();
+			if (!alive)
+				continue;
+			if (!best ||
+			    QOS_LVL(e->qos) > QOS_LVL(best->qos) ||
+			    (QOS_LVL(e->qos) == QOS_LVL(best->qos) &&
+			     e->qos > best->qos))
+				best = e;
+		}
+		if (best)
+			out = best->qos;
+	}
+	mutex_unlock(&xr_lock);
+	put_pid(key);
+
+	req.qos = out;
+	if (copy_to_user(uarg, &req, sizeof(req)))
+		return -EFAULT;
+	return 0;
+}
+
+/* ------------------------------------------------------------------------ */
+/* nr11 SET_ASYNC_BINDER                                                     */
+/* ------------------------------------------------------------------------ */
+
+/*
+ * [官方] qi_set_async_binder 依赖 binder vendor hook 实现异步 binder 的 QoS
+ * 继承。[保守] 4.19 无 vendor hook，无法同机制适配：只做与 nr7 相同的
+ * tid/uid 校验并存储标志，返回 0，避免 SurfaceFlinger 每次刷错误日志。
+ * 新建条目同样受 XR_ENT_PER_UID 配额约束（S1）。
+ */
+static long xr_set_async_binder(void __user *uarg)
+{
+	struct xr_qos_req req;
+	struct task_struct *p = NULL;
+	struct pid *pid = NULL;
+	struct pid *tgid = NULL;
+	struct xr_ent *e;
+	kuid_t tuid;
+	bool app;
+	long ret;
+
+	atomic_inc(&c_async);
+
+	if (copy_from_user(&req, uarg, sizeof(req))) {
+		atomic_inc(&c_reject);
+		return -EFAULT;
+	}
+
+	ret = xr_resolve(req.tid, &p);
+	if (ret)
+		return ret;
+
+	pid = get_task_pid(p, PIDTYPE_PID);
+	tgid = get_task_pid(p, PIDTYPE_TGID);
+	if (!pid || !tgid) {
+		atomic_inc(&c_reject);
+		ret = -EINVAL;
+		goto out_put;
+	}
+
+	app = !xr_uid_privileged(current_uid());
+	tuid = task_uid(p);
+
+	ret = 0;
+	mutex_lock(&xr_lock);
+	e = xr_ent_find(pid);
+	if (req.qos) {
+		if (!e)
+			ret = xr_ent_alloc(&pid, &tgid, tuid, app, &e);
+		if (!ret)
+			e->async = 1;
+	} else if (e) {
+		e->async = 0;
+		if (!e->qos && !e->own_rt)
+			xr_ent_free(e);
+	}
+	mutex_unlock(&xr_lock);
+
+out_put:
+	put_pid(pid);
+	put_pid(tgid);
+	put_task_struct(p);
+	return ret;
+}
+
+/* ------------------------------------------------------------------------ */
+/* 分发                                                                      */
+/* ------------------------------------------------------------------------ */
+
+/*
+ * [官方] perf_actuator xr_fbt_ioctl（报告 30 §1.2），检查顺序与返回值一致：
+ *   1. arg==0            -> -EINVAL
+ *   2. type != 'x'       -> -EINVAL
+ *   3. nr >= 12          -> -ERANGE（v1 的 nr12 SET_MIN 由此关闭，与官方一致）
+ *   4. cmd 不是已实现 nr 的完整 cmd（整字比较，含方向与大小）-> -ENOENT
+ *   5. handler 返回值原样返回
+ * 与官方的差异：官方 nr10（0x400C780A，xr_qi qos_event_handler）有处理者，
+ * 本驱动未实现，返回 -ENOENT；libxqos 不发 nr10，不受影响。
+ */
+static long xr_fbt_do_ioctl(unsigned int cmd, void __user *uarg)
+{
+	if (!uarg || _IOC_TYPE(cmd) != XR_FBT_MAGIC) {
+		atomic_inc(&c_reject);
+		return -EINVAL;
+	}
+	if (_IOC_NR(cmd) >= XR_FBT_NR_LIMIT) {
+		atomic_inc(&c_erange);
+		return -ERANGE;
+	}
+
+	switch (cmd) {
+	case XR_SET_TID_QOS_EXT:
+		return xr_set_tid_qos(uarg);
+	case XR_GET_PID_QOS_EXT:
+		return xr_get_qos(uarg, true);
+	case XR_GET_TID_QOS_EXT:
+		return xr_get_qos(uarg, false);
+	case XR_SET_ASYNC_BINDER:
+		return xr_set_async_binder(uarg);
+	default:
+		atomic_inc(&c_other);
+		return -ENOENT;
 	}
 }
 
 static long xr_fbt_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 {
-	return xr_fbt_do_ioctl(f, cmd, (void __user *)arg);
+	return xr_fbt_do_ioctl(cmd, (void __user *)arg);
 }
 
 #ifdef CONFIG_COMPAT
+/* 结构体只有两个 32 位字段，两种 ABI 布局相同，cmd 值也相同 */
 static long xr_fbt_compat_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 {
-	return xr_fbt_do_ioctl(f, cmd, compat_ptr(arg));
+	return xr_fbt_do_ioctl(cmd, compat_ptr(arg));
 }
 #endif
 
-static int xr_fbt_open(struct inode *inode, struct file *file)
+/* [官方] xr_fbt_open 直接返回 0，无校验 */
+static int xr_fbt_open(struct inode *inode, struct file *f)
 {
-	return nonseekable_open(inode, file);
-}
-
-static int xr_fbt_release(struct inode *inode, struct file *file)
-{
-	/* Deliberately nothing: the engine never closes its fd and the fd is
-	 * shared per-process, so per-fd cleanup is meaningless. State is
-	 * bounded by slots[] + max_ms + boost_period instead. */
 	return 0;
 }
 
 static const struct file_operations xr_fbt_fops = {
 	.owner		= THIS_MODULE,
 	.open		= xr_fbt_open,
-	.release	= xr_fbt_release,
-	.llseek		= no_llseek,
 	.unlocked_ioctl	= xr_fbt_ioctl,
 #ifdef CONFIG_COMPAT
 	.compat_ioctl	= xr_fbt_compat_ioctl,
 #endif
+	.llseek		= noop_llseek,
 };
 
+/*
+ * .mode 只影响 devtmpfs 里的节点。Android 的 /dev 是 tmpfs，节点由 ueventd
+ * 创建，没有匹配规则时是 0600 root:root，这里的 0666 不起作用（S2）。
+ * 实际权限必须靠 ueventd 规则或 post-fs-data 的 chmod 0666，SELinux 需要
+ * 给 surfaceflinger/system_server 和 app 域放行（见 README §部署前提）。
+ * 官方是 mode=0 + init.target.rc chmod 666。
+ */
 static struct miscdevice xr_fbt_misc = {
 	.minor	= MISC_DYNAMIC_MINOR,
 	.name	= "xr_fbt",
 	.fops	= &xr_fbt_fops,
-	.mode	= 0666,		/* ueventd may still chmod it, see README */
+	.mode	= 0666,
 };
-
-/* ---------------------------------------------------------- init / exit */
 
 static int __init xr_fbt_init(void)
 {
 	int ret;
 
-	BUILD_BUG_ON(sizeof(struct xr_fbt_req) != 24);
-	BUILD_BUG_ON(XR_FBT_IOCTL != 0x4018780C);
+	BUILD_BUG_ON(sizeof(struct xr_qos_req) != 8);
+	BUILD_BUG_ON(XR_SET_TID_QOS_EXT != 0x40087807);
+	BUILD_BUG_ON(XR_GET_PID_QOS_EXT != 0xC0087808);
+	BUILD_BUG_ON(XR_GET_TID_QOS_EXT != 0xC0087809);
+	BUILD_BUG_ON(XR_SET_ASYNC_BINDER != 0x4008780B);
 
-	/* HIGHPRI|UNBOUND: not pinned to the (possibly little) ioctl CPU. */
-	xr_wq = alloc_workqueue("xr_fbt_wq", WQ_HIGHPRI | WQ_UNBOUND, 1);
-	if (!xr_wq)
-		return -ENOMEM;
-	INIT_DELAYED_WORK(&xr_dw, xr_freq_workfn);
-
-	ret = cpufreq_register_notifier(&xr_nb, CPUFREQ_POLICY_NOTIFIER);
-	if (ret) {
-		pr_err("cpufreq_register_notifier failed: %d\n", ret);
-		destroy_workqueue(xr_wq);
-		return ret;
-	}
-	xr_nb_registered = true;
-
+	/*
+	 * 跟踪表是静态数组、回收用 system_wq 上的静态 delayed_work，均无运行时
+	 * 分配，不会初始化失败；唯一可失败的步骤是 misc_register。
+	 */
 	ret = misc_register(&xr_fbt_misc);
 	if (ret) {
-		cpufreq_unregister_notifier(&xr_nb, CPUFREQ_POLICY_NOTIFIER);
-		destroy_workqueue(xr_wq);
+		pr_err("misc_register failed: %d\n", ret);
 		return ret;
 	}
-	pr_info("loaded (v0 shell unless act_sched/act_freq set), /dev/xr_fbt minor %d\n",
-		xr_fbt_misc.minor);
+	WRITE_ONCE(xr_inited, true);
+
+	pr_info("loaded: /dev/xr_fbt QoS nr7/8/9/11 (nr>=12 -ERANGE), qos_rt=%d rt_per_uid_max=%d table=%d\n",
+		READ_ONCE(qos_rt), READ_ONCE(rt_per_uid_max), XR_TBL_SIZE);
 	return 0;
 }
 
+/*
+ * built-in 时不会被调用（module_exit 在非模块构建中被丢弃）。
+ * 改成模块时：fops.owner 保证没有打开的 fd 时才能卸载，所以这里不会与
+ * ioctl 并发；先注销设备，再停回收任务，最后恢复全部 RT 并清表。
+ */
 static void __exit xr_fbt_exit(void)
 {
-	struct pid *put[XR_SLOTS + 1];
-	int np = 0, i;
-
-	/* No ioctl can be running: every open fd holds a module reference. */
+	WRITE_ONCE(xr_inited, false);
 	misc_deregister(&xr_fbt_misc);
-	WRITE_ONCE(xr_stopping, true);
-	cancel_delayed_work_sync(&xr_dw);
-
-	/* Undo every per-task boost we still own and free all slots. */
-	rcu_read_lock();
-	spin_lock(&slot_lock);
-	for (i = 0; i < XR_SLOTS; i++) {
-		struct xr_slot *s = &slots[i];
-		struct task_struct *t;
-
-		if (!s->pid)
-			continue;
-		t = pid_task(s->pid, PIDTYPE_PID);
-		if (t && s->own_boost)
-			boost_clear(t);
-		slot_drop(s, put, &np);
-	}
-	spin_unlock(&slot_lock);
-	rcu_read_unlock();
-	put_pids(put, np);
-
-	/* Drop the frequency floor, then the notifier (waits for in-flight
-	 * callbacks), then the queue (cancel_*_sync above guarantees no work
-	 * is pending or running). */
-	cancel_delayed_work_sync(&xr_dw);
-	freq_apply(false);
-	WRITE_ONCE(xr_min_khz, 0);
-	if (xr_nb_registered)
-		cpufreq_unregister_notifier(&xr_nb, CPUFREQ_POLICY_NOTIFIER);
-	destroy_workqueue(xr_wq);
+	cancel_delayed_work_sync(&xr_gc_work);
+	xr_restore_all(true);
 	pr_info("unloaded\n");
 }
 
@@ -748,4 +976,4 @@ module_init(xr_fbt_init);
 module_exit(xr_fbt_exit);
 
 MODULE_LICENSE("GPL");
-MODULE_DESCRIPTION("xr_fbt: /dev/xr_fbt SET_MIN responder (shell + per-task boost + freq floor)");
+MODULE_DESCRIPTION("xr_fbt v2: official /dev/xr_fbt QoS ioctls (nr7/8/9/11) for 4.19");

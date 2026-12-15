@@ -53,11 +53,13 @@ config SF_BINDER
 	  Xiaomi restore surfaceflinger binder priority FIFO
 
 config XR_FBT
-	bool "xr_fbt: /dev/xr_fbt SET_MIN responder for the desktop engine"
+	bool "xr_fbt: Xiaomi QoS interface (/dev/xr_fbt)"
 	depends on SCHED_WALT
 	help
-	  Provides /dev/xr_fbt (ioctl _IOW('x',12,24)). Actions are off by default
-	  and enabled at runtime via /sys/module/xr_fbt/parameters/act_sched, act_freq.
+	  Provides /dev/xr_fbt with the official QoS ioctls used by libxqos
+	  (set tid qos, read back, async binder flag). The scheduling effect
+	  (SCHED_RR for render threads) is off by default and is enabled at
+	  runtime through /sys/module/xr_fbt/parameters/qos_rt.
 
 source "drivers/xiaomi/fragmention/Kconfig"
 
