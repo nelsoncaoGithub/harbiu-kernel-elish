@@ -22,6 +22,16 @@ config MIGT
 	help
 	  Boost cpufreq when current frame drawing time too long
 
+config METIS_COMPAT
+	bool "metis.ko minimal-subset compatibility (/dev/metis)"
+	depends on MIGT && CPU_FREQ
+	help
+	  Provides /dev/metis (frame boost, timed dynamic VIP, UI/Render
+	  thread VIP) and the /sys/module/metis/parameters table of the
+	  official sheng metis module. VIP is delivered through
+	  pkg.migt.xr_vip so that game_vip_task() picks the thread up.
+	  Runtime switch: metis_compat_enable.
+
 config MILLET
 	bool "MIUI frozen framework"
 	depends on PACKAGE_RUNTIME_INFO

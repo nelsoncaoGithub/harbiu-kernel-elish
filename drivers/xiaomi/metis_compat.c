@@ -1,0 +1,766 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * metis_compat - 4.19 上的 sheng metis.ko "最小子集"兼容层
+ *
+ * 目标内核：4.19（elish），built-in。对象名为 metis.o，所以模块参数出现在
+ * /sys/module/metis/parameters/，与 sheng 一致。
+ *
+ * 规格来源：分析报告/44 §2.1、§5 C 行、§6 第 3 步；报告 47 §1、§3、§1.2。
+ * 标记：【确认】= 报告里已读汇编；【推断】/【未知】= 报告也没有把握，取保守值。
+ *
+ * /dev/metis（misc，只按 cmd & 0xff 分派，不校验 type/方向）：
+ *   入口门：metis_compat_enable==0 -> -ENOTTY（等同设备不存在，内核侧总开关）；
+ *           mi_fboost_enable==0 -> -EPERM（sheng 返回 -1）【确认】。
+ *   nr0 / nr6  帧 boost 开始 / 帧内加急 -> 抬高"当前 CPU 所在簇"的 cpufreq 下限
+ *   nr3        帧结束 -> 空操作（回落由超时 work 负责，见 case 3）
+ *   nr1 / nr2  登记当前线程（UI/Render）-> VIP，1 秒（nr2 到期 +1s 【确认】；
+ *              nr1 在 sheng 是 0x200 弱标记，这里按 nr2 同样处理 【推断】）
+ *   nr7  {tid,秒}  动态 VIP，秒数夹到 [1,119]【确认，报告 47 §1.2】
+ *   nr8  {tid,ms}  动态 VIP，毫秒夹到 [200,500]【确认】
+ *   nr12 {tid,ms}  请求型 VIP，毫秒夹到 [4,100]（sheng：mi_vip_task_req(min(ms/4,25)
+ *              jiffies)，HZ=250）；ms<=0 时 sheng 取默认值，这里取下限 【未知】
+ *   nr9 / nr13 {tid}  清除 VIP
+ *   nr4/5/10/11、nr>13：返回 0，不做任何操作【确认】
+ *
+ * VIP 实现：置 migt 的 pkg.migt.xr_vip 的 XR_VIP_SRC_METIS 位，game_vip_task()
+ * 认它（fair.c 选核）。不用 mi_vip_task_req()（60 s 上限、游戏模式下被忽略、
+ * 污染 mi_dynamic_vip_num）。带超时：一张 64 项的表 + 一个 delayed_work。
+ *
+ * 帧 boost 实现：自带 cpufreq policy notifier（CPUFREQ_ADJUST 里抬 policy->min，
+ * 与 migt 的 boost_adjust_notify 同一机制，不碰 migt 的状态），由 workqueue 调
+ * cpufreq_update_policy 生效；每次 boost 都同时武装 mi_boost_duration 毫秒的
+ * 回落 delayed_work，所以不依赖 nr3 一定到达。
+ */
+
+#define pr_fmt(fmt) "metis: " fmt
+
+#include <linux/module.h>
+#include <linux/moduleparam.h>
+#include <linux/init.h>
+#include <linux/kernel.h>
+#include <linux/fs.h>
+#include <linux/miscdevice.h>
+#include <linux/uaccess.h>
+#include <linux/compat.h>
+#include <linux/spinlock.h>
+#include <linux/mutex.h>
+#include <linux/workqueue.h>
+#include <linux/jiffies.h>
+#include <linux/sched.h>
+#include <linux/sched/signal.h>
+#include <linux/sched/task.h>
+#include <linux/cpufreq.h>
+#include <linux/cpu.h>
+#include <linux/topology.h>
+#include <linux/cred.h>
+#include <linux/uidgid.h>
+#include <linux/atomic.h>
+#include <linux/pkg_stat.h>
+
+/* ------------------------------------------------------------------------ */
+/* 模块参数（名字与 sheng metis.ko 一致，报告 44 §2.1）                       */
+/* ------------------------------------------------------------------------ */
+
+/* 本兼容层自己的总开关（非 sheng 参数）：0 = /dev/metis 表现为不存在，且撤销所有状态 */
+static int metis_compat_enable = 1;
+/* 非特权 uid 同时持有的 VIP 条目数上限（非 sheng 参数） */
+static int metis_vip_per_uid_max = 16;
+/* 帧 boost 的默认抬升比例：min_cluster_freqs 对应簇为 0 时，取 cpuinfo.max_freq 的此百分比
+ * （sheng 的 min_cluster_freqs 默认值未知【未知】，取保守的 50%） */
+static int metis_boost_pct = 50;
+
+/* 真正生效的参数 */
+static int mi_fboost_enable;			/* sheng 默认 0，由框架写 1 【确认】 */
+static int mi_boost_duration = 255;		/* ms，sheng 默认 255 【确认】 */
+static unsigned int min_cluster_freqs[3];	/* kHz，[小,中,大]；0 = 用 metis_boost_pct */
+static unsigned int min_cluster_nr = 3;
+
+/* 只存不用：int 类型 */
+#define METIS_INT(name, def)						\
+	static int name = (def);					\
+	module_param(name, int, 0644)
+
+METIS_INT(mpc_fboost_enable, 0);
+METIS_INT(fperiod, 8);
+METIS_INT(user_min_freq, 0);
+METIS_INT(mi_freq_enable, 0);
+METIS_INT(thermal_break_enable, 0);
+METIS_INT(is_break_enable, 0);
+METIS_INT(suspend_vip_enable, 0);
+METIS_INT(common_persist_vip_task, 0);
+METIS_INT(vip_link_enable, 0);
+METIS_INT(mi_link_enable, 0);
+METIS_INT(mi_lock_blocked_pid, 0);
+METIS_INT(cluaff_control, 0);
+METIS_INT(metis_wakeup_enable, 0);
+METIS_INT(metis_rtg_wakeup_enable, 1);
+METIS_INT(metis_wakeup_task, 0);
+METIS_INT(preempt_sysprocess, 1);
+METIS_INT(limit_bgtask_sched, 0);
+METIS_INT(sched_doctor_enable, 0);
+METIS_INT(normal_running_too_long_thresh, 0);
+METIS_INT(rt_running_too_long_thresh, 0);
+METIS_INT(trace_motion_event, 0);
+METIS_INT(viptask_maxcpu_nr, 0);
+
+/* 只存不用：字符串类型（"写入即生效"的列表型参数，这里只保存最后一次写入） */
+#define METIS_STR(name)							\
+	static char name[64];						\
+	module_param_string(name, name, sizeof(name), 0644)
+
+METIS_STR(mi_viptask);
+METIS_STR(add_mi_viptask_enqueue_boost);
+METIS_STR(del_mi_viptask_enqueue_boost);
+METIS_STR(add_mi_viptask_sched_priority);
+METIS_STR(del_mi_viptask_sched_priority);
+METIS_STR(add_mi_viptask_sched_lit_core);
+METIS_STR(del_mi_viptask_sched_lit_core);
+METIS_STR(add_lclus_affinity_uidlist);
+METIS_STR(add_mclus_affinity_uidlist);
+METIS_STR(add_bclus_affinity_uidlist);
+METIS_STR(del_lclus_affinity_uidlist);
+METIS_STR(del_mclus_affinity_uidlist);
+METIS_STR(del_bclus_affinity_uidlist);
+METIS_STR(show_lclus_affinity_uidlist);
+METIS_STR(show_mclus_affinity_uidlist);
+METIS_STR(show_bclus_affinity_uidlist);
+METIS_STR(reset_clus_affinity_uidlist);
+METIS_STR(add_rebind_task_lit);
+METIS_STR(add_rebind_task_mid);
+METIS_STR(add_rebind_task_big);
+METIS_STR(del_rebind_task_lit);
+METIS_STR(del_rebind_task_mid);
+METIS_STR(del_rebind_task_big);
+METIS_STR(show_rebind_task_lit);
+METIS_STR(show_rebind_task_mid);
+METIS_STR(show_rebind_task_big);
+METIS_STR(reset_rebind_task);
+
+/* sheng 里 clear_persist_vip_task 是 0200（只写）；这里只存 */
+static int clear_persist_vip_task;
+module_param(clear_persist_vip_task, int, 0200);
+
+module_param_array(min_cluster_freqs, uint, &min_cluster_nr, 0644);
+MODULE_PARM_DESC(min_cluster_freqs, "per-cluster frame-boost floor in kHz [lit,mid,big]; 0 = metis_boost_pct of max");
+module_param(mi_boost_duration, int, 0644);
+MODULE_PARM_DESC(mi_boost_duration, "frame boost auto-expiry in ms, clamped 1..1000 (default 255)");
+module_param(metis_boost_pct, int, 0644);
+MODULE_PARM_DESC(metis_boost_pct, "boost floor as % of cpuinfo.max_freq when min_cluster_freqs is 0 (default 50)");
+module_param(metis_vip_per_uid_max, int, 0644);
+MODULE_PARM_DESC(metis_vip_per_uid_max, "max VIP entries held by one unprivileged uid (default 16)");
+
+/* migt.c 里的同名全局变量；libboost 会往 metis/parameters/minor_window_app 写，4.19 上这个值在 migt 里 */
+extern unsigned int minor_window_app;
+module_param_named(minor_window_app, minor_window_app, uint, 0644);
+
+/* 计数器（只读） */
+static atomic_t c_ioctl = ATOMIC_INIT(0);
+static atomic_t c_gated = ATOMIC_INIT(0);	/* 被 enable 门挡掉 */
+static atomic_t c_reject = ATOMIC_INIT(0);	/* 参数/权限校验失败 */
+static atomic_t c_vip_set = ATOMIC_INIT(0);	/* 置位/刷新 VIP */
+static atomic_t c_vip_clr = ATOMIC_INIT(0);	/* 清位（到期、显式、回收、总开关） */
+static atomic_t c_vip_capped = ATOMIC_INIT(0);	/* 表满或超每 uid 上限 */
+static atomic_t c_boost = ATOMIC_INIT(0);	/* 帧 boost 开始（nr0/6） */
+static atomic_t c_boost_off = ATOMIC_INIT(0);	/* 帧 boost 撤销（nr3/超时/总开关） */
+
+static int metis_cnt_get(char *buf, const struct kernel_param *kp)
+{
+	return scnprintf(buf, PAGE_SIZE, "%d\n", atomic_read((atomic_t *)kp->arg));
+}
+
+static int metis_cnt_set(const char *val, const struct kernel_param *kp)
+{
+	return -EPERM;
+}
+
+static const struct kernel_param_ops metis_cnt_ops = {
+	.set = metis_cnt_set,
+	.get = metis_cnt_get,
+};
+
+module_param_cb(cnt_ioctl, &metis_cnt_ops, &c_ioctl, 0444);
+module_param_cb(cnt_gated, &metis_cnt_ops, &c_gated, 0444);
+module_param_cb(cnt_reject, &metis_cnt_ops, &c_reject, 0444);
+module_param_cb(cnt_vip_set, &metis_cnt_ops, &c_vip_set, 0444);
+module_param_cb(cnt_vip_clr, &metis_cnt_ops, &c_vip_clr, 0444);
+module_param_cb(cnt_vip_capped, &metis_cnt_ops, &c_vip_capped, 0444);
+module_param_cb(cnt_boost, &metis_cnt_ops, &c_boost, 0444);
+module_param_cb(cnt_boost_off, &metis_cnt_ops, &c_boost_off, 0444);
+
+static bool metis_inited;
+
+/* ------------------------------------------------------------------------ */
+/* 限时 VIP 表                                                                */
+/* ------------------------------------------------------------------------ */
+
+#define MVIP_MAX	64		/* 全表上限 */
+#define MVIP_SCAN_MAX	(5 * HZ)	/* 死线程回收的最长间隔 */
+#define AID_ROOT	0
+#define AID_SYSTEM	1000
+
+/*
+ * 每项持有一个 task_struct 引用；置位、清位、放引用的配对都在 mvip_lock 下完成
+ * （put_task_struct 在锁外），所以"表里有项 <=> 线程上 XR_VIP_SRC_METIS 位已置"。
+ */
+struct mvip {
+	struct task_struct *task;	/* NULL = 空槽 */
+	unsigned long expire;		/* jiffies */
+	kuid_t uid;			/* 调用者非特权时的目标 uid，用于配额 */
+	bool app;
+};
+
+static struct mvip mvip_tbl[MVIP_MAX];
+static DEFINE_SPINLOCK(mvip_lock);
+static unsigned long mvip_armed;	/* 已武装的 work 触发时刻；0 = 未武装 */
+static int mvip_cnt;
+
+static void mvip_work_fn(struct work_struct *work);
+static DECLARE_DELAYED_WORK(mvip_work, mvip_work_fn);
+
+static bool metis_task_gone(struct task_struct *p)
+{
+	return READ_ONCE(p->exit_state) || (READ_ONCE(p->flags) & PF_EXITING);
+}
+
+/* 调用方持有 mvip_lock；需要时（新的触发时刻更早）重新武装回收 work */
+static void mvip_arm_locked(unsigned long when)
+{
+	unsigned long now = jiffies;
+	unsigned long delay;
+
+	if (mvip_armed && time_before_eq(mvip_armed, when))
+		return;
+	mvip_armed = when;
+	delay = time_after(when, now) ? when - now : 0;
+	mod_delayed_work(system_wq, &mvip_work, delay);
+}
+
+static struct mvip *mvip_find_locked(struct task_struct *p)
+{
+	int i;
+
+	for (i = 0; i < MVIP_MAX; i++)
+		if (mvip_tbl[i].task == p)
+			return &mvip_tbl[i];
+	return NULL;
+}
+
+/* 返回 0 或 -ENOSPC（只存不生效） */
+static int mvip_set(struct task_struct *p, unsigned int ms, bool app)
+{
+	unsigned long exp = jiffies + msecs_to_jiffies(ms);
+	struct mvip *e;
+	kuid_t u = task_uid(p);
+	int i, n = 0;
+	int ret = 0;
+
+	spin_lock(&mvip_lock);
+	/* 总开关在锁内复查：与 metis_enable_set 的"先写值、后清表"配合，关闭后不会再有新项 */
+	if (!READ_ONCE(metis_compat_enable)) {
+		ret = -EPERM;
+		goto out;
+	}
+	e = mvip_find_locked(p);
+	if (!e) {
+		if (app) {
+			for (i = 0; i < MVIP_MAX; i++)
+				if (mvip_tbl[i].task && mvip_tbl[i].app &&
+				    uid_eq(mvip_tbl[i].uid, u))
+					n++;
+		}
+		if (app && n >= READ_ONCE(metis_vip_per_uid_max)) {
+			ret = -ENOSPC;
+			goto out;
+		}
+		for (i = 0; i < MVIP_MAX; i++)
+			if (!mvip_tbl[i].task) {
+				e = &mvip_tbl[i];
+				break;
+			}
+		if (!e) {
+			ret = -ENOSPC;
+			goto out;
+		}
+		get_task_struct(p);
+		e->task = p;
+		e->uid = u;
+		e->app = app;
+		mvip_cnt++;
+	}
+	e->expire = exp;
+	migt_set_xr_vip(p, XR_VIP_SRC_METIS);
+	atomic_inc(&c_vip_set);
+	mvip_arm_locked(exp);
+out:
+	spin_unlock(&mvip_lock);
+	if (ret == -ENOSPC)
+		atomic_inc(&c_vip_capped);
+	return ret;
+}
+
+static void mvip_clear(struct task_struct *p)
+{
+	struct task_struct *drop = NULL;
+	struct mvip *e;
+
+	spin_lock(&mvip_lock);
+	e = mvip_find_locked(p);
+	if (e) {
+		migt_clear_xr_vip(p, XR_VIP_SRC_METIS);
+		drop = e->task;
+		e->task = NULL;
+		mvip_cnt--;
+		atomic_inc(&c_vip_clr);
+	}
+	spin_unlock(&mvip_lock);
+	if (drop)
+		put_task_struct(drop);
+}
+
+/* all=true：清空整张表（总开关关闭用）；否则只回收到期/已退出的项 */
+static void mvip_reap(bool all)
+{
+	struct task_struct *drop[MVIP_MAX];
+	unsigned long now = jiffies;
+	unsigned long next = 0;
+	int n = 0, i;
+	bool more;
+
+	spin_lock(&mvip_lock);
+	mvip_armed = 0;
+	for (i = 0; i < MVIP_MAX; i++) {
+		struct mvip *e = &mvip_tbl[i];
+
+		if (!e->task)
+			continue;
+		if (all || time_after_eq(now, e->expire) || metis_task_gone(e->task)) {
+			migt_clear_xr_vip(e->task, XR_VIP_SRC_METIS);
+			drop[n++] = e->task;
+			e->task = NULL;
+			mvip_cnt--;
+			atomic_inc(&c_vip_clr);
+		} else if (!next || time_before(e->expire, next)) {
+			next = e->expire;
+		}
+	}
+	more = mvip_cnt > 0;
+	if (more && !all) {
+		/* 最迟 MVIP_SCAN_MAX 后再扫一次，回收已退出线程的引用 */
+		if (time_after(next, now + MVIP_SCAN_MAX))
+			next = now + MVIP_SCAN_MAX;
+		mvip_arm_locked(next);
+	}
+	spin_unlock(&mvip_lock);
+
+	for (i = 0; i < n; i++)
+		put_task_struct(drop[i]);
+}
+
+static void mvip_work_fn(struct work_struct *work)
+{
+	mvip_reap(false);
+}
+
+/* ------------------------------------------------------------------------ */
+/* 帧 boost：抬高所在簇的 cpufreq 下限，超时自动回落                           */
+/* ------------------------------------------------------------------------ */
+
+static DEFINE_SPINLOCK(boost_lock);
+static unsigned long boost_cpus;	/* 当前要求抬升的 CPU 位图（整簇），boost_lock 保护写 */
+static unsigned long boost_applied;	/* 已经下发过 cpufreq_update_policy 的位图，sync_lock 保护 */
+static DEFINE_MUTEX(boost_sync_lock);
+static struct workqueue_struct *boost_wq;
+
+static void boost_off_fn(struct work_struct *work);
+static void boost_sync_fn(struct work_struct *work);
+static DECLARE_DELAYED_WORK(boost_off_work, boost_off_fn);
+static DECLARE_WORK(boost_sync_work, boost_sync_fn);
+
+/* policy 的簇序号（按各簇第一个 CPU 的升序）：用来索引 min_cluster_freqs[] */
+static int boost_cluster_idx(unsigned int cpu)
+{
+	unsigned int first = cpumask_first(cpu_coregroup_mask(cpu));
+	unsigned int c;
+	int idx = 0;
+
+	for (c = 0; c < first; c++)
+		if (c == cpumask_first(cpu_coregroup_mask(c)))
+			idx++;
+	return idx;
+}
+
+/*
+ * CPUFREQ_ADJUST：与 migt 的 boost_adjust_notify 同一机制。
+ * 下限不超过 policy->max：cpufreq_verify_within_limits(min>max) 会把 max 抬到 min，
+ * 会顶穿热限/用户上限，所以先夹到 max。
+ */
+static int metis_adjust_notify(struct notifier_block *nb, unsigned long val, void *data)
+{
+	struct cpufreq_policy *policy = data;
+	unsigned long mask;
+	unsigned int khz;
+	int idx;
+
+	if (val != CPUFREQ_ADJUST)
+		return NOTIFY_OK;
+	mask = READ_ONCE(boost_cpus);
+	if (!mask || !test_bit(policy->cpu, &mask))
+		return NOTIFY_OK;
+
+	idx = boost_cluster_idx(policy->cpu);
+	khz = idx < ARRAY_SIZE(min_cluster_freqs) ? READ_ONCE(min_cluster_freqs[idx]) : 0;
+	if (!khz)
+		khz = (u64)policy->cpuinfo.max_freq * clamp(READ_ONCE(metis_boost_pct), 1, 100) / 100;
+	khz = min(khz, policy->max);
+	if (khz > policy->min)
+		cpufreq_verify_within_limits(policy, khz, UINT_MAX);
+	return NOTIFY_OK;
+}
+
+static struct notifier_block metis_adjust_nb = {
+	.notifier_call = metis_adjust_notify,
+};
+
+static void boost_update_policy(unsigned int cpu)
+{
+	struct cpufreq_policy *policy = cpufreq_cpu_get(cpu);
+
+	if (!policy)
+		return;
+	cpufreq_update_policy(cpu);
+	cpufreq_cpu_put(policy);
+}
+
+/* 把 boost_cpus 与 boost_applied 的差异（簇）下发给 cpufreq */
+static void boost_sync_fn(struct work_struct *work)
+{
+	unsigned long want, diff, done = 0;
+	unsigned int cpu;
+
+	mutex_lock(&boost_sync_lock);
+	spin_lock(&boost_lock);
+	want = boost_cpus;
+	spin_unlock(&boost_lock);
+
+	diff = want ^ boost_applied;
+	get_online_cpus();
+	for_each_set_bit(cpu, &diff, BITS_PER_LONG) {
+		const struct cpumask *grp;
+
+		if (cpu >= nr_cpu_ids)
+			break;
+		grp = cpu_coregroup_mask(cpu);
+		if (test_bit(cpu, &done))
+			continue;
+		if (cpu_online(cpu))
+			boost_update_policy(cpu);
+		done |= cpumask_bits(grp)[0];
+	}
+	put_online_cpus();
+	boost_applied = want;
+	mutex_unlock(&boost_sync_lock);
+}
+
+static void boost_off_fn(struct work_struct *work)
+{
+	spin_lock(&boost_lock);
+	boost_cpus = 0;
+	spin_unlock(&boost_lock);
+	atomic_inc(&c_boost_off);
+	boost_sync_fn(NULL);
+}
+
+/* 抬高当前 CPU 所在簇；总是同时（重新）武装回落 work */
+static void boost_start(void)
+{
+	unsigned long mask;
+	unsigned int ms = clamp(READ_ONCE(mi_boost_duration), 1, 1000);
+	bool changed;
+	int cpu = get_cpu();
+
+	mask = cpumask_bits(cpu_coregroup_mask(cpu))[0];
+	put_cpu();
+
+	spin_lock(&boost_lock);
+	if (!READ_ONCE(metis_compat_enable)) {	/* 与 boost_stop 的清理配合，关闭后不再置位 */
+		spin_unlock(&boost_lock);
+		return;
+	}
+	changed = (boost_cpus | mask) != boost_cpus;
+	boost_cpus |= mask;
+	/* 在同一临界区里武装回落，保证"置位 => 必有回落 work 在排队" */
+	mod_delayed_work(boost_wq, &boost_off_work, msecs_to_jiffies(ms));
+	spin_unlock(&boost_lock);
+
+	atomic_inc(&c_boost);
+	if (changed)
+		queue_work(boost_wq, &boost_sync_work);
+}
+
+static void boost_stop(void)
+{
+	bool was;
+
+	spin_lock(&boost_lock);
+	was = boost_cpus != 0;
+	boost_cpus = 0;
+	/* 必须与清零在同一临界区：否则会取消掉并发 boost_start 刚武装的回落 work */
+	cancel_delayed_work(&boost_off_work);
+	spin_unlock(&boost_lock);
+
+	if (was) {
+		atomic_inc(&c_boost_off);
+		queue_work(boost_wq, &boost_sync_work);
+	}
+}
+
+/* ------------------------------------------------------------------------ */
+/* 总开关                                                                     */
+/* ------------------------------------------------------------------------ */
+
+static int metis_enable_set(const char *val, const struct kernel_param *kp)
+{
+	int v, ret;
+
+	ret = kstrtoint(val, 0, &v);
+	if (ret)
+		return ret;
+	if (v != 0 && v != 1)
+		return -EINVAL;
+
+	/* 先写值再清理：关闭之后进来的 ioctl 在入口就被挡掉 */
+	WRITE_ONCE(metis_compat_enable, v);
+	if (!v && READ_ONCE(metis_inited)) {
+		mvip_reap(true);	/* 回收 work 若还在排队，之后只会扫到空表 */
+		boost_stop();
+	}
+	return 0;
+}
+
+static const struct kernel_param_ops metis_enable_ops = {
+	.set = metis_enable_set,
+	.get = param_get_int,
+};
+module_param_cb(metis_compat_enable, &metis_enable_ops, &metis_compat_enable, 0644);
+MODULE_PARM_DESC(metis_compat_enable, "1: /dev/metis active; 0: behaves as absent and clears all VIP/boost state (default 1)");
+
+/* ------------------------------------------------------------------------ */
+/* ioctl                                                                      */
+/* ------------------------------------------------------------------------ */
+
+struct metis_req {
+	__s32 tid;
+	__s32 val;
+};
+
+static struct task_struct *metis_find_get(pid_t tid)
+{
+	struct task_struct *p;
+
+	rcu_read_lock();
+	p = find_task_by_vpid(tid);
+	if (p)
+		get_task_struct(p);
+	rcu_read_unlock();
+	return p;
+}
+
+/* 与 xr_fbt 一致：uid 0/1000，或与目标线程同 uid */
+static bool metis_caller_may(struct task_struct *p)
+{
+	kuid_t me = current_uid();
+
+	if (uid_eq(me, KUIDT_INIT(AID_ROOT)) || uid_eq(me, KUIDT_INIT(AID_SYSTEM)))
+		return true;
+	return uid_eq(me, task_uid(p));
+}
+
+static bool metis_caller_privileged(void)
+{
+	kuid_t me = current_uid();
+
+	return uid_eq(me, KUIDT_INIT(AID_ROOT)) || uid_eq(me, KUIDT_INIT(AID_SYSTEM));
+}
+
+/*
+ * 目标是别的线程（nr7/8/12）。val 的单位是 unit_ms（nr7 秒=1000，nr8/12 毫秒=1），
+ * 换算成毫秒后夹到 [lo_ms, hi_ms]；val<1 按 1 处理（nr7 的 val=0 取 1 秒【确认】）。
+ */
+static long metis_vip_req(void __user *uarg, unsigned int lo_ms, unsigned int hi_ms,
+			  unsigned int unit_ms)
+{
+	struct metis_req req;
+	struct task_struct *p;
+	unsigned int val, ms;
+	int ret;
+
+	if (copy_from_user(&req, uarg, sizeof(req))) {
+		atomic_inc(&c_reject);
+		return -EFAULT;
+	}
+	if (req.tid < 1) {
+		atomic_inc(&c_reject);
+		return -EINVAL;
+	}
+	p = metis_find_get(req.tid);
+	if (!p || (p->flags & PF_KTHREAD) || !metis_caller_may(p) || metis_task_gone(p)) {
+		if (p)
+			put_task_struct(p);
+		atomic_inc(&c_reject);
+		return -EINVAL;
+	}
+	val = req.val < 1 ? 1 : min_t(unsigned int, req.val, hi_ms / unit_ms);	/* 先封顶，免得乘法溢出 */
+	ms = clamp(val * unit_ms, lo_ms, hi_ms);
+	ret = mvip_set(p, ms, !metis_caller_privileged());
+	put_task_struct(p);
+	/* 超配额、总开关刚关闭：只存不生效，对用户态仍返回 0（与 xr_fbt 一致，避免刷日志） */
+	return (ret == -ENOSPC || ret == -EPERM) ? 0 : ret;
+}
+
+static long metis_vip_clear_req(void __user *uarg)
+{
+	__s32 tid;
+	struct task_struct *p;
+
+	if (copy_from_user(&tid, uarg, sizeof(tid))) {
+		atomic_inc(&c_reject);
+		return -EFAULT;
+	}
+	if (tid < 1) {
+		atomic_inc(&c_reject);
+		return -EINVAL;
+	}
+	p = metis_find_get(tid);
+	if (!p || !metis_caller_may(p)) {
+		if (p)
+			put_task_struct(p);
+		atomic_inc(&c_reject);
+		return -EINVAL;
+	}
+	mvip_clear(p);
+	put_task_struct(p);
+	return 0;
+}
+
+static long metis_do_ioctl(unsigned int cmd, unsigned long arg)
+{
+	void __user *uarg = (void __user *)arg;
+
+	atomic_inc(&c_ioctl);
+	if (!READ_ONCE(metis_compat_enable)) {
+		atomic_inc(&c_gated);
+		return -ENOTTY;
+	}
+	if (!READ_ONCE(mi_fboost_enable)) {
+		atomic_inc(&c_gated);
+		return -EPERM;		/* sheng 返回 -1 【确认】 */
+	}
+
+	switch (cmd & 0xff) {
+	case 0:
+	case 6:
+		boost_start();
+		return 0;
+	case 3:
+		/*
+		 * 帧结束：sheng 只在"已超过 mi_boost_duration"时才撤销，而那正是回落
+		 * work 在做的事【确认】；这里不立即撤销，避免每帧 start/stop 造成
+		 * cpufreq_update_policy 抖动。boost 在最后一次 nr0/6 之后
+		 * mi_boost_duration ms 自动回落。
+		 */
+		return 0;
+	case 1:
+	case 2:
+		/* 当前线程，1 秒；每帧调用即每帧刷新到期时间 */
+		mvip_set(current, 1000, !metis_caller_privileged());
+		return 0;
+	case 7:		/* {tid,秒}，夹到 1..119 秒 */
+		return metis_vip_req(uarg, 1000, 119000, 1000);
+	case 8:		/* {tid,ms}，夹到 200..500 ms */
+		return metis_vip_req(uarg, 200, 500, 1);
+	case 12:	/* {tid,ms}，夹到 4..100 ms */
+		return metis_vip_req(uarg, 4, 100, 1);
+	case 9:
+	case 13:
+		return metis_vip_clear_req(uarg);
+	default:	/* 4/5/10/11 与 nr>13 */
+		return 0;
+	}
+}
+
+static long metis_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
+{
+	return metis_do_ioctl(cmd, arg);
+}
+
+#ifdef CONFIG_COMPAT
+static long metis_compat_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
+{
+	return metis_do_ioctl(cmd, (unsigned long)compat_ptr(arg));
+}
+#endif
+
+static int metis_open(struct inode *inode, struct file *f)
+{
+	return 0;	/* 无状态：每帧 open/ioctl/close 不分配任何东西 */
+}
+
+static const struct file_operations metis_fops = {
+	.owner		= THIS_MODULE,
+	.open		= metis_open,
+	.unlocked_ioctl	= metis_ioctl,
+#ifdef CONFIG_COMPAT
+	.compat_ioctl	= metis_compat_ioctl,
+#endif
+	.llseek		= noop_llseek,
+};
+
+static struct miscdevice metis_misc = {
+	.minor	= MISC_DYNAMIC_MINOR,
+	.name	= "metis",
+	.fops	= &metis_fops,
+	.mode	= 0666,
+};
+
+static int __init metis_compat_init(void)
+{
+	int ret;
+
+	boost_wq = alloc_workqueue("metis_boost", WQ_HIGHPRI | WQ_UNBOUND, 1);
+	if (!boost_wq)
+		return -ENOMEM;
+	ret = cpufreq_register_notifier(&metis_adjust_nb, CPUFREQ_POLICY_NOTIFIER);
+	if (ret)
+		goto err_wq;
+	ret = misc_register(&metis_misc);
+	if (ret)
+		goto err_nb;
+	WRITE_ONCE(metis_inited, true);
+	pr_info("loaded: /dev/metis subset (nr0-3,6-9,12,13), compat_enable=%d fboost_enable=%d\n",
+		READ_ONCE(metis_compat_enable), READ_ONCE(mi_fboost_enable));
+	return 0;
+err_nb:
+	cpufreq_unregister_notifier(&metis_adjust_nb, CPUFREQ_POLICY_NOTIFIER);
+err_wq:
+	destroy_workqueue(boost_wq);
+	return ret;
+}
+
+static void __exit metis_compat_exit(void)
+{
+	WRITE_ONCE(metis_inited, false);
+	misc_deregister(&metis_misc);
+	cancel_delayed_work_sync(&boost_off_work);
+	boost_stop();
+	flush_workqueue(boost_wq);
+	cpufreq_unregister_notifier(&metis_adjust_nb, CPUFREQ_POLICY_NOTIFIER);
+	destroy_workqueue(boost_wq);
+	mvip_reap(true);
+	cancel_delayed_work_sync(&mvip_work);
+}
+
+module_init(metis_compat_init);
+module_exit(metis_compat_exit);
+
+MODULE_LICENSE("GPL");
+MODULE_DESCRIPTION("metis.ko minimal-subset compatibility (/dev/metis) for 4.19");
