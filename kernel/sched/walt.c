@@ -2722,6 +2722,35 @@ static void transfer_busy_time(struct rq *rq, struct related_thread_group *grp,
  */
 unsigned int __read_mostly sysctl_sched_coloc_downmigrate_ns;
 
+/*
+ * Master switch for cgroup based colocation (cpu.uclamp.colocate).  0: no task
+ * is in DEFAULT_CGROUP_COLOC_ID by cgroup rules; 1 (default): per cgroup flag.
+ */
+unsigned int __read_mostly sysctl_sched_colocate_enable = 1;
+
+int sched_colocate_enable_handler(struct ctl_table *table, int write,
+				  void __user *buffer, size_t *lenp,
+				  loff_t *ppos)
+{
+	static DEFINE_MUTEX(handler_mutex);
+	unsigned int old;
+	int ret;
+
+	mutex_lock(&handler_mutex);
+	old = sysctl_sched_colocate_enable;
+	ret = proc_douintvec_minmax(table, write, buffer, lenp, ppos);
+	if (!ret && write && old != sysctl_sched_colocate_enable) {
+#ifdef CPUCTL_WALT_COLOC
+		/* the store above is visible before the sweep takes any lock */
+		smp_mb();
+		cpuctl_colocate_resync();
+#endif
+	}
+	mutex_unlock(&handler_mutex);
+
+	return ret;
+}
+
 struct related_thread_group *related_thread_groups[MAX_NUM_CGROUP_COLOC_ID];
 static LIST_HEAD(active_related_thread_groups);
 DEFINE_RWLOCK(related_thread_group_lock);

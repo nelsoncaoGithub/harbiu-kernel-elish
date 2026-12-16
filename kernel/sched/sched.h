@@ -3071,6 +3071,7 @@ static inline bool task_cgroup_colocated(struct task_struct *p)
 extern bool task_sched_boost(struct task_struct *p);
 extern int sync_cgroup_colocation(struct task_struct *p, bool insert);
 extern bool task_cgroup_colocated(struct task_struct *p);
+extern void cpuctl_colocate_resync(void);
 extern void update_cgroup_boost_settings(void);
 extern void restore_cgroup_boost_settings(void);
 

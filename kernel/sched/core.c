@@ -7984,18 +7984,30 @@ static int cpu_cgroup_can_attach(struct cgroup_taskset *tset)
 	return ret;
 }
 
+#ifdef CPUCTL_WALT_COLOC
+static DEFINE_MUTEX(cpuctl_coloc_mutex);
+#endif
+
 static void cpu_cgroup_attach(struct cgroup_taskset *tset)
 {
 	struct task_struct *task;
 	struct cgroup_subsys_state *css;
 
+#ifdef CPUCTL_WALT_COLOC
+	/* serialize against sched_colocate_enable toggles (see colocate_resync) */
+	mutex_lock(&cpuctl_coloc_mutex);
+#endif
 	cgroup_taskset_for_each(task, css, tset) {
 		sched_move_task(task);
 #ifdef CPUCTL_WALT_COLOC
 		/* enter/leave the WALT default colocation group per dst cgroup */
-		sync_cgroup_colocation(task, css_tg(css)->colocate);
+		sync_cgroup_colocation(task, css_tg(css)->colocate &&
+				       READ_ONCE(sysctl_sched_colocate_enable));
 #endif
 	}
+#ifdef CPUCTL_WALT_COLOC
+	mutex_unlock(&cpuctl_coloc_mutex);
+#endif
 }
 
 #ifdef CONFIG_UCLAMP_TASK_GROUP
@@ -8205,8 +8217,6 @@ static u64 cpu_uclamp_ls_read_u64(struct cgroup_subsys_state *css,
  * default colocation group (DEFAULT_CGROUP_COLOC_ID); while conservative
  * sched_boost is on, only groups with sched_boost_no_override=1 stay boosted.
  */
-static DEFINE_MUTEX(cpuctl_coloc_mutex);
-
 bool task_cgroup_colocated(struct task_struct *p)
 {
 	struct task_group *tg;
@@ -8215,7 +8225,8 @@ bool task_cgroup_colocated(struct task_struct *p)
 	rcu_read_lock();
 	tg = READ_ONCE(p->sched_task_group);
 	if (tg)
-		colocated = READ_ONCE(tg->colocate);
+		colocated = READ_ONCE(tg->colocate) &&
+			    READ_ONCE(sysctl_sched_colocate_enable);
 	rcu_read_unlock();
 
 	return colocated;
@@ -8296,12 +8307,53 @@ static int cpu_colocate_write_u64(struct cgroup_subsys_state *css,
 	while ((p = css_task_iter_next(&it))) {
 		if (READ_ONCE(tg->colocate) != colocate)
 			break;
-		sync_cgroup_colocation(p, colocate);
+		sync_cgroup_colocation(p, colocate &&
+				       READ_ONCE(sysctl_sched_colocate_enable));
 	}
 	css_task_iter_end(&it);
 	mutex_unlock(&cpuctl_coloc_mutex);
 
 	return 0;
+}
+
+/*
+ * sysctl kernel.sched_colocate_enable changed: put every task of the
+ * colocate=1 groups in (1) / out of (0) DEFAULT_CGROUP_COLOC_ID.  The new
+ * value is already published (and ordered by the related_thread_group_lock
+ * taken in every visit) so fork/attach that come later see it; attach is
+ * serialized by cpuctl_coloc_mutex.  Walks the hierarchy RCU-restart style so
+ * that css_task_iter (not RCU-safe to sleep in) runs with a css reference.
+ */
+void cpuctl_colocate_resync(void)
+{
+	struct cgroup_subsys_state *root = &root_task_group.css;
+	struct cgroup_subsys_state *pos = NULL, *next;
+	struct css_task_iter it;
+	struct task_struct *p;
+	bool on;
+
+	mutex_lock(&cpuctl_coloc_mutex);
+	for (;;) {
+		rcu_read_lock();
+		next = pos ?: root;
+		do {
+			next = css_next_descendant_pre(next, root);
+		} while (next && !(READ_ONCE(css_tg(next)->colocate) &&
+				   css_tryget_online(next)));
+		rcu_read_unlock();
+		if (pos)
+			css_put(pos);
+		if (!next)
+			break;
+		pos = next;
+
+		on = READ_ONCE(sysctl_sched_colocate_enable);
+		css_task_iter_start(pos, 0, &it);
+		while ((p = css_task_iter_next(&it)))
+			sync_cgroup_colocation(p, on && css_tg(pos)->colocate);
+		css_task_iter_end(&it);
+	}
+	mutex_unlock(&cpuctl_coloc_mutex);
 }
 
 static u64 cpu_sched_boost_no_override_read_u64(struct cgroup_subsys_state *css,
