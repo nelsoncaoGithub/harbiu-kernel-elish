@@ -32,6 +32,16 @@ config METIS_COMPAT
 	  pkg.migt.xr_vip so that game_vip_task() picks the thread up.
 	  Runtime switch: metis_compat_enable.
 
+config MI_VIP_LINK
+	bool "binder / lock VIP inheritance (sheng metis link + game_link)"
+	depends on METIS_COMPAT
+	help
+	  A base-VIP waiter (binder client, mutex/rwsem/rt_mutex waiter)
+	  temporarily marks the server thread / lock owner as link VIP
+	  (one level, time limited). Effect is CPU selection only.
+	  Switches: metis.vip_link_enable, metis.mi_link_enable,
+	  metis.vip_link_preempt.
+
 config MILLET
 	bool "MIUI frozen framework"
 	depends on PACKAGE_RUNTIME_INFO

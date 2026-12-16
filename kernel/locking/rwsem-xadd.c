@@ -116,6 +116,25 @@ enum rwsem_wake_type {
  * - woken process blocks are discarded from the list after having task zeroed
  * - writers are only marked woken if downgrading is false
  */
+#ifdef CONFIG_MI_VIP_LINK
+#include <linux/vip_link.h>
+/* wait_lock held, IRQs off: only a refcounted mark on a real writer owner */
+static inline void rwsem_vip_link_wait(struct rw_semaphore *sem)
+{
+	struct task_struct *owner;
+
+	if (!static_branch_unlikely(&vip_link_key))
+		return;
+	rcu_read_lock();
+	owner = READ_ONCE(sem->owner);
+	if (owner && !((unsigned long)owner & RWSEM_ANONYMOUSLY_OWNED))
+		vip_link_lock_wait(owner);
+	rcu_read_unlock();
+}
+#else
+static inline void rwsem_vip_link_wait(struct rw_semaphore *sem) {}
+#endif
+
 static void __rwsem_mark_wake(struct rw_semaphore *sem,
 			      enum rwsem_wake_type wake_type,
 			      struct wake_q_head *wake_q)
@@ -254,6 +273,7 @@ __rwsem_down_read_failed_common(struct rw_semaphore *sem, int state)
 
 	/* is_first_waiter == true means we are first in the queue */
 	is_first_waiter = rwsem_list_add_per_prio(&waiter, sem);
+	rwsem_vip_link_wait(sem);
 
 	/* we're now waiting on the lock, but no longer actively locking */
 	count = atomic_long_add_return(adjustment, &sem->count);
@@ -545,6 +565,7 @@ __rwsem_down_write_failed_common(struct rw_semaphore *sem, int state)
 	 * so there is no read locks that were queued ahead of us.
 	 */
 	is_first_waiter = rwsem_list_add_per_prio(&waiter, sem);
+	rwsem_vip_link_wait(sem);
 
 	/* we're now waiting on the lock, but no longer actively locking */
 	if (waiting) {

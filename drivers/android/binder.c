@@ -686,6 +686,9 @@ struct binder_transaction {
 	u8	prio_force;
 	u8	prio_force_rt;
 #endif
+#ifdef CONFIG_MI_VIP_LINK
+	bool	vip_link;
+#endif
 	kuid_t	sender_euid;
 	binder_uintptr_t security_ctx;
 	/**
@@ -698,6 +701,7 @@ struct binder_transaction {
 };
 
 #include "binder_prio.h"
+#include <linux/vip_link.h>
 
 /**
  * struct binder_object - union of flat binder object types
@@ -1349,6 +1353,9 @@ static void binder_transaction_priority(struct task_struct *task,
 
 	binder_set_priority(task, desired_prio);
 	binder_prio_apply(task, t);
+#ifdef CONFIG_MI_VIP_LINK
+	vip_link_binder_set(task, t->vip_link);
+#endif
 
 #ifdef CONFIG_MI_SCHED
 	mi_binder_set_vip_hook(t, task);
@@ -3607,6 +3614,9 @@ static void binder_transaction(struct binder_proc *proc,
 
 	binder_prio_trans(target_proc, thread, reply);
 	binder_prio_classify(t, thread, target_proc, reply);
+#ifdef CONFIG_MI_VIP_LINK
+	t->vip_link = vip_link_binder_classify(!!(t->flags & TF_ONE_WAY), reply);
+#endif
 
 	if (target_node && target_node->txn_security_ctx) {
 		u32 secid;
@@ -3937,6 +3947,9 @@ static void binder_transaction(struct binder_proc *proc,
 		mi_binder_restore_vip_hook(in_reply_to, current);
 #endif
 
+#ifdef CONFIG_MI_VIP_LINK
+		vip_link_release();
+#endif
 		binder_restore_priority(current, in_reply_to->saved_priority);
 		binder_free_transaction(in_reply_to);
 	} else if (!(t->flags & TF_ONE_WAY)) {
@@ -4057,6 +4070,9 @@ err_invalid_target_handle:
 	if (in_reply_to) {
 #ifdef CONFIG_MI_SCHED
 		mi_binder_restore_vip_hook(in_reply_to, current);
+#endif
+#ifdef CONFIG_MI_VIP_LINK
+		vip_link_release();
 #endif
 		binder_restore_priority(current, in_reply_to->saved_priority);
 		thread->return_error.cmd = BR_TRANSACTION_COMPLETE;
@@ -4684,6 +4700,9 @@ retry:
 
 #ifdef CONFIG_MI_SCHED
 		mi_binder_restore_vip_hook(NULL, current);
+#endif
+#ifdef CONFIG_MI_VIP_LINK
+		vip_link_release();
 #endif
 		binder_restore_priority(current, binder_prio_default(proc));
 	}

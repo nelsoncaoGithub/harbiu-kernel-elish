@@ -56,6 +56,7 @@
 #include <linux/uidgid.h>
 #include <linux/atomic.h>
 #include <linux/pkg_stat.h>
+#include <linux/vip_link.h>
 
 /* ------------------------------------------------------------------------ */
 /* 模块参数（名字与 sheng metis.ko 一致，报告 44 §2.1）                       */
@@ -95,9 +96,35 @@ METIS_INT(common_persist_vip_task, 0);
  *   没有可读的存储变量，默认值查不到；按"全链路通"取 1【推断】。
  */
 int metis_vip_link_enable = 1;
-module_param_named(vip_link_enable, metis_vip_link_enable, int, 0644);
 int metis_mi_link_enable;
+#ifdef CONFIG_MI_VIP_LINK
+/* setters keep the vip_link static key in sync (zero-cost hooks when both are 0) */
+static int metis_link_set(const char *val, const struct kernel_param *kp)
+{
+	int ret = param_set_int(val, kp);
+
+	if (!ret)
+		vip_link_key_update();
+	return ret;
+}
+static const struct kernel_param_ops metis_link_ops = {
+	.set = metis_link_set,
+	.get = param_get_int,
+};
+module_param_cb(vip_link_enable, &metis_link_ops, &metis_vip_link_enable, 0644);
+module_param_cb(mi_link_enable, &metis_link_ops, &metis_mi_link_enable, 0644);
+module_param_named(vip_link_preempt, metis_vip_link_preempt, int, 0644);
+
+static int __init metis_link_key_init(void)
+{
+	vip_link_key_update();
+	return 0;
+}
+late_initcall(metis_link_key_init);
+#else
+module_param_named(vip_link_enable, metis_vip_link_enable, int, 0644);
 module_param_named(mi_link_enable, metis_mi_link_enable, int, 0644);
+#endif
 int metis_mi_lock_blocked_pid;
 module_param_named(mi_lock_blocked_pid, metis_mi_lock_blocked_pid, int, 0644);
 METIS_INT(cluaff_control, 0);

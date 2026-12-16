@@ -21,6 +21,7 @@
  *  Copyright (C) 2007 Red Hat, Inc., Peter Zijlstra
  */
 #include "sched.h"
+#include <linux/vip_link.h>
 
 #include <trace/events/sched.h>
 
@@ -8335,6 +8336,13 @@ static void check_preempt_wakeup(struct rq *rq, struct task_struct *p, int wake_
 	 */
 	if (unlikely(throttled_hierarchy(cfs_rq_of(pse))))
 		return;
+
+#ifdef CONFIG_MI_VIP_LINK
+	if (vip_link_wake_preempt(curr, p)) {
+		resched_curr(rq);
+		return;
+	}
+#endif
 
 	if (sched_feat(NEXT_BUDDY) && scale && !(wake_flags & WF_FORK)) {
 		set_next_buddy(pse);

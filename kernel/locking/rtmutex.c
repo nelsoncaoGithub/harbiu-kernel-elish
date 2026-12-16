@@ -20,6 +20,7 @@
 #include <linux/timer.h>
 
 #include "rtmutex_common.h"
+#include <linux/vip_link.h>
 
 /*
  * lock->owner state tracking:
@@ -1268,9 +1269,14 @@ rt_mutex_slowlock(struct rt_mutex *lock, int state,
 
 	ret = task_blocks_on_rt_mutex(lock, &waiter, current, chwalk);
 
-	if (likely(!ret))
+	if (likely(!ret)) {
+#ifdef CONFIG_MI_VIP_LINK
+		if (static_branch_unlikely(&vip_link_key))
+			vip_link_lock_wait(rt_mutex_owner(lock));
+#endif
 		/* sleep on the mutex */
 		ret = __rt_mutex_slowlock(lock, state, timeout, &waiter);
+	}
 
 	if (unlikely(ret)) {
 		__set_current_state(TASK_RUNNING);
@@ -1351,6 +1357,9 @@ static bool __sched rt_mutex_slowunlock(struct rt_mutex *lock,
 	raw_spin_lock_irqsave(&lock->wait_lock, flags);
 
 	debug_rt_mutex_unlock(lock);
+#ifdef CONFIG_MI_VIP_LINK
+	vip_link_release();
+#endif
 
 	/*
 	 * We must be careful here if the fast path is enabled. If we

@@ -36,6 +36,8 @@
 # include "mutex.h"
 #endif
 
+#include <linux/vip_link.h>
+
 #ifdef CONFIG_MI_SCHED
 extern void mi_mutex_list_add_hook(struct mutex *lock,struct mutex_waiter *waiter,
 					struct list_head *list, bool * already_on_list);
@@ -1010,6 +1012,14 @@ __mutex_lock_common(struct mutex *lock, long state, unsigned int subclass,
 #ifdef CONFIG_MI_SCHED
 	mi_mutex_wait_start_hook(lock);
 #endif
+#ifdef CONFIG_MI_VIP_LINK
+	if (static_branch_unlikely(&vip_link_key)) {
+		/* owner may unlock+exit concurrently: RCU keeps task_struct valid */
+		rcu_read_lock();
+		vip_link_lock_wait(__mutex_owner(lock));
+		rcu_read_unlock();
+	}
+#endif
 
 	set_current_state(state);
 	for (;;) {
@@ -1263,6 +1273,9 @@ static noinline void __sched __mutex_unlock_slowpath(struct mutex *lock, unsigne
 
 	spin_lock(&lock->wait_lock);
 	debug_mutex_unlock(lock);
+#ifdef CONFIG_MI_VIP_LINK
+	vip_link_release();
+#endif
 	if (!list_empty(&lock->wait_list)) {
 		/* get the first entry from the wait-list: */
 		struct mutex_waiter *waiter =

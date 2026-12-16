@@ -14,6 +14,7 @@
 #include <linux/atomic.h>
 
 #include "rwsem.h"
+#include <linux/vip_link.h>
 
 /*
  * lock for reading
@@ -132,6 +133,9 @@ void up_write(struct rw_semaphore *sem)
 	rwsem_release(&sem->dep_map, _RET_IP_);
 	DEBUG_RWSEMS_WARN_ON(sem->owner != current);
 
+#ifdef CONFIG_MI_VIP_LINK
+	vip_link_release();
+#endif
 	rwsem_clear_owner(sem);
 	__up_write(sem);
 }
@@ -146,6 +150,9 @@ void downgrade_write(struct rw_semaphore *sem)
 	lock_downgrade(&sem->dep_map, _RET_IP_);
 	DEBUG_RWSEMS_WARN_ON(sem->owner != current);
 
+#ifdef CONFIG_MI_VIP_LINK
+	vip_link_release();
+#endif
 	rwsem_set_reader_owned(sem);
 	__downgrade_write(sem);
 }
