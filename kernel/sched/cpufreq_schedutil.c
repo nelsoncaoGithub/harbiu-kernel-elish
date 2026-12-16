@@ -24,6 +24,12 @@ struct sugov_tunables {
 	unsigned int		hispeed_load;
 	unsigned int		hispeed_freq;
 	unsigned int		rtg_boost_freq;
+	/*
+	 * Adaptive frequency window (sheng waltgov semantics). Both 0 means
+	 * disabled: the feature only engages when adaptive_high_freq != 0.
+	 */
+	unsigned int		adaptive_low_freq;
+	unsigned int		adaptive_high_freq;
 	bool			pl;
 };
 
@@ -340,6 +346,26 @@ static unsigned int get_next_freq(struct sugov_policy *sg_policy,
 #else
 	freq = map_util_freq(util, freq, max);
 #endif
+
+	/*
+	 * Adaptive freq (ported from sheng cpufreq_walt.c get_next_freq()):
+	 * raw < low          -> low
+	 * low <= raw <= high -> high
+	 * raw > high         -> unchanged
+	 * Tunables are written lock-free from sysfs; snapshot them once.
+	 */
+	{
+		unsigned int a_high = READ_ONCE(sg_policy->tunables->adaptive_high_freq);
+
+		if (a_high) {
+			unsigned int a_low = READ_ONCE(sg_policy->tunables->adaptive_low_freq);
+
+			if (freq < a_low)
+				freq = a_low;
+			else if (freq <= a_high)
+				freq = a_high;
+		}
+	}
 
 	trace_sugov_next_freq(policy->cpu, util, max, freq);
 
@@ -1082,7 +1108,56 @@ static ssize_t pl_store(struct gov_attr_set *attr_set, const char *buf,
 static struct governor_attr hispeed_load = __ATTR_RW(hispeed_load);
 static struct governor_attr hispeed_freq = __ATTR_RW(hispeed_freq);
 static struct governor_attr rtg_boost_freq = __ATTR_RW(rtg_boost_freq);
+static ssize_t adaptive_low_freq_show(struct gov_attr_set *attr_set, char *buf)
+{
+	struct sugov_tunables *tunables = to_sugov_tunables(attr_set);
+
+	return scnprintf(buf, PAGE_SIZE, "%u\n", tunables->adaptive_low_freq);
+}
+
+static ssize_t adaptive_low_freq_store(struct gov_attr_set *attr_set,
+				       const char *buf, size_t count)
+{
+	struct sugov_tunables *tunables = to_sugov_tunables(attr_set);
+	struct sugov_policy *sg_policy;
+	unsigned int val;
+
+	if (kstrtouint(buf, 10, &val))
+		return -EINVAL;
+
+	WRITE_ONCE(tunables->adaptive_low_freq, val);
+	/* the cached raw freq may now map to a different adaptive freq */
+	list_for_each_entry(sg_policy, &attr_set->policy_list, tunables_hook)
+		sg_policy->need_freq_update = true;
+	return count;
+}
+
+static ssize_t adaptive_high_freq_show(struct gov_attr_set *attr_set, char *buf)
+{
+	struct sugov_tunables *tunables = to_sugov_tunables(attr_set);
+
+	return scnprintf(buf, PAGE_SIZE, "%u\n", tunables->adaptive_high_freq);
+}
+
+static ssize_t adaptive_high_freq_store(struct gov_attr_set *attr_set,
+					const char *buf, size_t count)
+{
+	struct sugov_tunables *tunables = to_sugov_tunables(attr_set);
+	struct sugov_policy *sg_policy;
+	unsigned int val;
+
+	if (kstrtouint(buf, 10, &val))
+		return -EINVAL;
+
+	WRITE_ONCE(tunables->adaptive_high_freq, val);
+	list_for_each_entry(sg_policy, &attr_set->policy_list, tunables_hook)
+		sg_policy->need_freq_update = true;
+	return count;
+}
+
 static struct governor_attr pl = __ATTR_RW(pl);
+static struct governor_attr adaptive_low_freq = __ATTR_RW(adaptive_low_freq);
+static struct governor_attr adaptive_high_freq = __ATTR_RW(adaptive_high_freq);
 
 static struct attribute *sugov_attributes[] = {
 	&up_rate_limit_us.attr,
@@ -1091,6 +1166,8 @@ static struct attribute *sugov_attributes[] = {
 	&hispeed_freq.attr,
 	&rtg_boost_freq.attr,
 	&pl.attr,
+	&adaptive_low_freq.attr,
+	&adaptive_high_freq.attr,
 	NULL
 };
 
@@ -1215,6 +1292,8 @@ static void sugov_tunables_save(struct cpufreq_policy *policy,
 	cached->hispeed_freq = tunables->hispeed_freq;
 	cached->up_rate_limit_us = tunables->up_rate_limit_us;
 	cached->down_rate_limit_us = tunables->down_rate_limit_us;
+	cached->adaptive_low_freq = tunables->adaptive_low_freq;
+	cached->adaptive_high_freq = tunables->adaptive_high_freq;
 }
 
 static void sugov_clear_global_tunables(void)
@@ -1238,6 +1317,8 @@ static void sugov_tunables_restore(struct cpufreq_policy *policy)
 	tunables->hispeed_freq = cached->hispeed_freq;
 	tunables->up_rate_limit_us = cached->up_rate_limit_us;
 	tunables->down_rate_limit_us = cached->down_rate_limit_us;
+	tunables->adaptive_low_freq = cached->adaptive_low_freq;
+	tunables->adaptive_high_freq = cached->adaptive_high_freq;
 }
 
 static int sugov_init(struct cpufreq_policy *policy)

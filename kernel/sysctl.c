@@ -519,6 +519,14 @@ static struct ctl_table kern_table[] = {
 		.extra2		= &one_thousand,
 	},
 	{
+		/* sheng sched_asymcap_boost: 0 = off (default), nonzero = on */
+		.procname	= "sched_asymcap_boost",
+		.data		= &sysctl_sched_asymcap_boost,
+		.maxlen		= sizeof(unsigned int),
+		.mode		= 0644,
+		.proc_handler	= proc_douintvec,
+	},
+	{
 		.procname	= "sched_walt_rotate_big_tasks",
 		.data		= &sysctl_sched_walt_rotate_big_tasks,
 		.maxlen		= sizeof(unsigned int),

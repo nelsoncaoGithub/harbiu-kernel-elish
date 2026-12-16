@@ -20,6 +20,8 @@
 unsigned int mi_sched_boost;
 #endif
 unsigned int sysctl_sched_boost; /* To/from userspace */
+/* sheng sched_asymcap_boost; 0 = disabled (default) */
+unsigned int sysctl_sched_asymcap_boost;
 #ifdef CONFIG_XIAOMI_MIUI
 unsigned int sysctl_sched_boost_top_app;
 #endif

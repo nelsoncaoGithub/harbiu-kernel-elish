@@ -3002,6 +3002,14 @@ static inline int sched_boost(void)
 	return sched_boost_type;
 }
 
+/*
+ * sheng sched_asymcap_boost: when set, load balance / boosted placement may
+ * treat any non-min cluster CPU as boosted regardless of overutilization.
+ * Consumers (fair.c) are wired separately; default 0 changes nothing.
+ */
+#define ASYMCAP_BOOST(cpu)	(READ_ONCE(sysctl_sched_asymcap_boost) && \
+				 !is_min_capacity_cpu(cpu))
+
 #ifdef CONFIG_XIAOMI_MIUI
 extern unsigned int mi_sched_boost;
 static inline int sched_mi_boost(void)
