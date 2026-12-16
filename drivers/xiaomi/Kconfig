@@ -42,6 +42,17 @@ config MI_VIP_LINK
 	  Switches: metis.vip_link_enable, metis.mi_link_enable,
 	  metis.vip_link_preempt.
 
+config MI_VIP_SCHED
+	bool "VIP priority in CFS (pick / wake-up preempt / tick)"
+	depends on MI_VIP_LINK
+	help
+	  VIP tasks (base VIP; link VIP too when metis.vip_link_preempt=1)
+	  are preferred in pick_next_entity(), preempt non-VIP curr on wake-up
+	  and at the tick, bounded by a per-rq VIP time budget (anti-starvation)
+	  and a per-rq VIP count cap. RT/DL are never affected.
+	  Switches: metis.vip_sched_enable, metis.vip_sched_budget_pct,
+	  metis.vip_sched_max_nr.
+
 config MILLET
 	bool "MIUI frozen framework"
 	depends on PACKAGE_RUNTIME_INFO

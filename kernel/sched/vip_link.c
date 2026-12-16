@@ -15,7 +15,8 @@
 #include <linux/pkg_stat.h>
 
 DEFINE_STATIC_KEY_FALSE(vip_link_key);
-int metis_vip_link_preempt;	/* optional wake-up preempt tier, default off */
+/* link VIP counts as VIP for vip_sched (pick/preempt), default off; see fair.c */
+int metis_vip_link_preempt;
 
 void vip_link_key_update(void)
 {
@@ -86,11 +87,4 @@ void __vip_link_release(void)
 void __vip_link_binder_set(struct task_struct *task)
 {
 	vip_link_mark(task, VIP_LINK_TTL_BINDER_MS);
-}
-
-bool __vip_link_preempt(struct task_struct *curr, struct task_struct *p)
-{
-	if (!READ_ONCE(metis_vip_link_preempt) || !vip_link_task(p))
-		return false;
-	return !game_vip_task(curr) && !rt_task(curr);
 }

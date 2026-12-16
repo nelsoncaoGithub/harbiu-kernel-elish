@@ -22,6 +22,7 @@
  */
 #include "sched.h"
 #include <linux/vip_link.h>
+#include <linux/vip_sched.h>
 
 #include <trace/events/sched.h>
 
@@ -4533,6 +4534,216 @@ set_next_entity(struct cfs_rq *cfs_rq, struct sched_entity *se)
 static int
 wakeup_preempt_entity(struct sched_entity *curr, struct sched_entity *se);
 
+#ifdef CONFIG_MI_VIP_SCHED
+/*
+ * VIP priority (see include/linux/vip_sched.h).
+ *
+ * Per-rq bounded array of runnable VIP tasks.  Membership is decided at
+ * enqueue (flag in p->pkg.migt.vip_listed, removed unconditionally in
+ * dequeue_task_fair()), but VIP-ness itself is always re-evaluated live
+ * (vip_sched_task()) when the list is consulted, so a mark that expired or
+ * was cleared while the task was queued only makes the entry inert.  No
+ * counter derived from the VIP flag exists.  All state is protected by the
+ * owning rq lock.
+ */
+struct vip_sched_rq {
+	struct task_struct *tasks[VIP_SCHED_NR_MAX];
+	u64 since[VIP_SCHED_NR_MAX];	/* rq_clock when it started waiting */
+	unsigned int nr;
+	u64 win_start;	/* rq_clock of the current budget window */
+	u64 used;	/* contended VIP runtime in this window, ns */
+	u64 acct;	/* part of the slice (acct_p, acct_slice) already in @used */
+	struct task_struct *acct_p;	/* identity only, never dereferenced */
+	u64 acct_slice;	/* prev_sum_exec_runtime of that slice */
+};
+static DEFINE_PER_CPU(struct vip_sched_rq, vip_sched_rq);
+
+/*
+ * Single definition of "VIP for the scheduler": base VIP; inherited (link)
+ * VIP only when metis.vip_link_preempt is set (that parameter is now the
+ * switch that gives link VIP scheduling priority; it no longer has a
+ * separate preempt path).
+ */
+static inline bool vip_sched_task(struct task_struct *p)
+{
+	return vip_task_base(p) ||
+	       (READ_ONCE(metis_vip_link_preempt) && vip_link_task(p));
+}
+
+static inline void vip_win_roll(struct vip_sched_rq *st, u64 now)
+{
+	if (now - st->win_start >= VIP_SCHED_WIN_NS) {
+		st->win_start = now;
+		st->used = 0;
+	}
+}
+
+static bool vip_budget_ok(struct vip_sched_rq *st, u64 now)
+{
+	int pct = clamp(READ_ONCE(metis_vip_sched_budget_pct), 1, 100);
+
+	vip_win_roll(st, now);
+	return st->used < div_u64(VIP_SCHED_WIN_NS * pct, 100);
+}
+
+static void vip_sched_enqueue(struct rq *rq, struct task_struct *p)
+{
+	struct vip_sched_rq *st = per_cpu_ptr(&vip_sched_rq, cpu_of(rq));
+	int cap = clamp(READ_ONCE(metis_vip_sched_max_nr), 1, VIP_SCHED_NR_MAX);
+
+	if (p->pkg.migt.vip_listed || st->nr >= cap || !vip_sched_task(p))
+		return;
+	st->since[st->nr] = rq_clock(rq);
+	st->tasks[st->nr++] = p;
+	p->pkg.migt.vip_listed = 1;
+}
+
+/* always runs (no key): membership must be dropped even after a disable */
+static void vip_sched_dequeue(struct rq *rq, struct task_struct *p)
+{
+	struct vip_sched_rq *st = per_cpu_ptr(&vip_sched_rq, cpu_of(rq));
+	unsigned int i;
+
+	for (i = 0; i < st->nr; i++) {
+		if (st->tasks[i] == p) {
+			st->tasks[i] = st->tasks[--st->nr];
+			st->since[i] = st->since[st->nr];
+			st->tasks[st->nr] = NULL;
+			p->pkg.migt.vip_listed = 0;
+			return;
+		}
+	}
+	SCHED_WARN_ON(1);	/* flag set but not on this rq's list */
+	p->pkg.migt.vip_listed = 0;
+}
+
+/* add the part of @p's current slice not accounted yet; only if contended */
+static void vip_sched_acct(struct rq *rq, struct vip_sched_rq *st,
+			   struct task_struct *p)
+{
+	u64 ran = p->se.sum_exec_runtime - p->se.prev_sum_exec_runtime;
+
+	vip_win_roll(st, rq_clock(rq));
+	if (st->acct_p != p || st->acct_slice != p->se.prev_sum_exec_runtime) {
+		st->acct_p = p;
+		st->acct_slice = p->se.prev_sum_exec_runtime;
+		st->acct = 0;
+	}
+	if (ran > st->acct) {
+		if (rq->cfs.h_nr_running > 1)
+			st->used += ran - st->acct;
+		st->acct = ran;
+	}
+}
+
+/* called at the start of pick_next_task_fair() for the outgoing task */
+static void vip_sched_put_prev(struct rq *rq, struct task_struct *prev)
+{
+	struct vip_sched_rq *st = per_cpu_ptr(&vip_sched_rq, cpu_of(rq));
+
+	/* idempotent per slice (idle_balance may re-enter with the same prev) */
+	if (prev->sched_class == &fair_sched_class && vip_sched_task(prev)) {
+		update_curr(cfs_rq_of(&prev->se));
+		vip_sched_acct(rq, st, prev);
+	}
+	/* prev goes back to waiting (if it stays queued): restart its wait clock */
+	if (prev->pkg.migt.vip_listed) {
+		unsigned int i;
+
+		for (i = 0; i < st->nr; i++)
+			if (st->tasks[i] == prev)
+				st->since[i] = rq_clock(rq);
+	}
+}
+
+/*
+ * Best (lowest vruntime) VIP-containing entity on @cfs_rq, or NULL.  The
+ * entity is the task itself at the leaf level, or the group entity that is
+ * its ancestor on this cfs_rq, so the normal top-down pick loop walks down
+ * to the VIP.  Ancestors must be queued (se->on_rq; curr counts as queued),
+ * which excludes throttled groups.
+ */
+static struct sched_entity *vip_pick_se(struct cfs_rq *cfs_rq)
+{
+	struct rq *rq = rq_of(cfs_rq);
+	struct vip_sched_rq *st = per_cpu_ptr(&vip_sched_rq, cpu_of(rq));
+	struct sched_entity *best = NULL, *se;
+	unsigned int i;
+
+	if (!st->nr || !vip_budget_ok(st, rq_clock(rq)))
+		return NULL;
+
+	for (i = 0; i < st->nr; i++) {
+		struct task_struct *p = st->tasks[i];
+
+		if (throttled_hierarchy(cfs_rq_of(&p->se)) || !vip_sched_task(p))
+			continue;
+		se = &p->se;
+		for_each_sched_entity(se) {
+			if (cfs_rq_of(se) == cfs_rq)
+				break;
+		}
+		if (!se || !se->on_rq)
+			continue;
+		if (!best || entity_before(se, best))
+			best = se;
+	}
+	return best;
+}
+
+/* is there a VIP other than @curr that has waited >= vip_sched_tick_wait_us (sheng: 2ms)? */
+static bool vip_sched_waiting(struct rq *rq, struct vip_sched_rq *st,
+			      struct task_struct *curr)
+{
+	u64 now = rq_clock(rq);
+	u64 wait = (u64)clamp(READ_ONCE(metis_vip_sched_tick_wait_us), 0, 1000000) * 1000;
+	unsigned int i;
+
+	for (i = 0; i < st->nr; i++) {
+		struct task_struct *p = st->tasks[i];
+
+		if (p != curr && now - st->since[i] >= wait &&
+		    !throttled_hierarchy(cfs_rq_of(&p->se)) && vip_sched_task(p))
+			return true;
+	}
+	return false;
+}
+
+static void vip_sched_tick(struct rq *rq, struct task_struct *curr)
+{
+	struct vip_sched_rq *st = per_cpu_ptr(&vip_sched_rq, cpu_of(rq));
+	bool cur_vip = vip_sched_task(curr);
+
+	if (cur_vip)
+		vip_sched_acct(rq, st, curr);
+
+	if (rq->cfs.h_nr_running < 2)
+		return;
+
+	if (cur_vip) {
+		/* budget gone: make curr go through a normal pick */
+		if (!vip_budget_ok(st, rq_clock(rq)))
+			resched_curr(rq);
+	} else if (st->nr && vip_budget_ok(st, rq_clock(rq)) &&
+		   vip_sched_waiting(rq, st, curr)) {
+		resched_curr(rq);
+	}
+}
+
+/* wake-up: VIP @p preempts non-VIP @curr while the budget lasts */
+static bool vip_sched_wake_preempt(struct rq *rq, struct task_struct *curr,
+				   struct task_struct *p)
+{
+	struct vip_sched_rq *st = per_cpu_ptr(&vip_sched_rq, cpu_of(rq));
+
+	if (p->policy != SCHED_NORMAL)
+		return false;
+	if (!vip_sched_task(p) || vip_sched_task(curr))
+		return false;	/* VIP vs VIP, non-VIP wakee: normal CFS rules */
+	return vip_budget_ok(st, rq_clock(rq));
+}
+#endif /* CONFIG_MI_VIP_SCHED */
+
 /*
  * Pick the next process, keeping these things in mind, in this order:
  * 1) keep things fair between processes/task groups
@@ -4543,8 +4754,19 @@ wakeup_preempt_entity(struct sched_entity *curr, struct sched_entity *se);
 static struct sched_entity *
 pick_next_entity(struct cfs_rq *cfs_rq, struct sched_entity *curr)
 {
-	struct sched_entity *left = __pick_first_entity(cfs_rq);
+	struct sched_entity *left;
 	struct sched_entity *se;
+
+#ifdef CONFIG_MI_VIP_SCHED
+	if (static_branch_unlikely(&vip_sched_key)) {
+		se = vip_pick_se(cfs_rq);
+		if (se) {
+			clear_buddies(cfs_rq, se);
+			return se;
+		}
+	}
+#endif
+	left = __pick_first_entity(cfs_rq);
 
 	/*
 	 * If curr is set we have to see if its left of the leftmost entity
@@ -5683,6 +5905,10 @@ enqueue_task_fair(struct rq *rq, struct task_struct *p, int flags)
 
 	assert_list_leaf_cfs_rq(rq);
 
+#ifdef CONFIG_MI_VIP_SCHED
+	if (static_branch_unlikely(&vip_sched_key))
+		vip_sched_enqueue(rq, p);
+#endif
 	hrtick_update(rq);
 }
 
@@ -5755,6 +5981,10 @@ static void dequeue_task_fair(struct rq *rq, struct task_struct *p, int flags)
 	}
 
 	util_est_dequeue(&rq->cfs, p, task_sleep);
+#ifdef CONFIG_MI_VIP_SCHED
+	if (unlikely(p->pkg.migt.vip_listed))
+		vip_sched_dequeue(rq, p);
+#endif
 	hrtick_update(rq);
 }
 
@@ -8337,8 +8567,9 @@ static void check_preempt_wakeup(struct rq *rq, struct task_struct *p, int wake_
 	if (unlikely(throttled_hierarchy(cfs_rq_of(pse))))
 		return;
 
-#ifdef CONFIG_MI_VIP_LINK
-	if (vip_link_wake_preempt(curr, p)) {
+#ifdef CONFIG_MI_VIP_SCHED
+	if (static_branch_unlikely(&vip_sched_key) &&
+	    vip_sched_wake_preempt(rq, curr, p)) {
 		resched_curr(rq);
 		return;
 	}
@@ -8415,6 +8646,10 @@ pick_next_task_fair(struct rq *rq, struct task_struct *prev, struct rq_flags *rf
 	struct task_struct *p;
 	int new_tasks;
 
+#ifdef CONFIG_MI_VIP_SCHED
+	if (static_branch_unlikely(&vip_sched_key))
+		vip_sched_put_prev(rq, prev);
+#endif
 again:
 	if (!cfs_rq->nr_running)
 		goto idle;
@@ -12256,6 +12491,11 @@ static void task_tick_fair(struct rq *rq, struct task_struct *curr, int queued)
 		cfs_rq = cfs_rq_of(se);
 		entity_tick(cfs_rq, se, queued);
 	}
+
+#ifdef CONFIG_MI_VIP_SCHED
+	if (static_branch_unlikely(&vip_sched_key))
+		vip_sched_tick(rq, curr);
+#endif
 
 	if (static_branch_unlikely(&sched_numa_balancing))
 		task_tick_numa(rq, curr);

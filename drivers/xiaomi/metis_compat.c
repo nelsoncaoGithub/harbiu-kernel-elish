@@ -57,6 +57,7 @@
 #include <linux/atomic.h>
 #include <linux/pkg_stat.h>
 #include <linux/vip_link.h>
+#include <linux/vip_sched.h>
 
 /* ------------------------------------------------------------------------ */
 /* 模块参数（名字与 sheng metis.ko 一致，报告 44 §2.1）                       */
@@ -114,6 +115,31 @@ static const struct kernel_param_ops metis_link_ops = {
 module_param_cb(vip_link_enable, &metis_link_ops, &metis_vip_link_enable, 0644);
 module_param_cb(mi_link_enable, &metis_link_ops, &metis_mi_link_enable, 0644);
 module_param_named(vip_link_preempt, metis_vip_link_preempt, int, 0644);
+#ifdef CONFIG_MI_VIP_SCHED
+static int metis_sched_set(const char *val, const struct kernel_param *kp)
+{
+	int ret = param_set_int(val, kp);
+
+	if (!ret)
+		vip_sched_key_update();
+	return ret;
+}
+static const struct kernel_param_ops metis_sched_ops = {
+	.set = metis_sched_set,
+	.get = param_get_int,
+};
+module_param_cb(vip_sched_enable, &metis_sched_ops, &metis_vip_sched_enable, 0644);
+module_param_named(vip_sched_budget_pct, metis_vip_sched_budget_pct, int, 0644);
+module_param_named(vip_sched_tick_wait_us, metis_vip_sched_tick_wait_us, int, 0644);
+module_param_named(vip_sched_max_nr, metis_vip_sched_max_nr, int, 0644);
+
+static int __init metis_sched_key_init(void)
+{
+	vip_sched_key_update();
+	return 0;
+}
+late_initcall(metis_sched_key_init);
+#endif
 
 static int __init metis_link_key_init(void)
 {

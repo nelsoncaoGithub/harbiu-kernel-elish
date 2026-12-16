@@ -84,6 +84,7 @@ struct package_runtime_info {
 		enum MIGT_TASK_TYPE flag;
 		atomic_t xr_vip;	/* XR_VIP_SRC_* mask; lockless, own word */
 		atomic_long_t vip_link_expire;	/* inherited (link) VIP, jiffies; 0 = none */
+		u8 vip_listed;	/* on the per-rq vip_sched list (rq lock) */
 		u32 wake_render;
 		unsigned long boost_end;
 		u64 run_times;

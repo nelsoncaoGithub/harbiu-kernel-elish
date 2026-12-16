@@ -4,7 +4,8 @@
  *
  * One level, no recursion, time limited: a base-VIP waiter marks the lock
  * owner / binder server thread with an inherited (link) VIP that expires after
- * a short TTL. Link VIP is consumed by game_vip_task() (CPU selection only).
+ * a short TTL. Link VIP is consumed by game_vip_task() (CPU selection; with CONFIG_MI_VIP_SCHED and metis.vip_link_preempt=1 also
+ * pick/preempt priority via vip_sched).
  * All hooks are guarded by vip_link_key: when both metis.vip_link_enable and
  * metis.mi_link_enable are 0 the cost is one patched-out branch.
  */
@@ -30,7 +31,6 @@ void __vip_link_lock_wait(struct task_struct *owner);
 void __vip_link_release(void);
 bool __vip_link_waiter_ok(struct task_struct *w);
 void __vip_link_binder_set(struct task_struct *task);
-bool __vip_link_preempt(struct task_struct *curr, struct task_struct *p);
 
 /* waiter (current) starts to sleep on a lock owned by @owner (may be NULL) */
 static inline void vip_link_lock_wait(struct task_struct *owner)
@@ -60,14 +60,6 @@ static inline void vip_link_binder_set(struct task_struct *task, bool want)
 		__vip_link_binder_set(task);
 }
 
-static inline bool vip_link_wake_preempt(struct task_struct *curr,
-					 struct task_struct *p)
-{
-	if (static_branch_unlikely(&vip_link_key))
-		return __vip_link_preempt(curr, p);
-	return false;
-}
-
 #else /* !CONFIG_MI_VIP_LINK */
 
 static inline void vip_link_lock_wait(struct task_struct *owner) {}
@@ -77,11 +69,6 @@ static inline bool vip_link_binder_classify(bool oneway, bool reply)
 	return false;
 }
 static inline void vip_link_binder_set(struct task_struct *task, bool want) {}
-static inline bool vip_link_wake_preempt(struct task_struct *curr,
-					 struct task_struct *p)
-{
-	return false;
-}
 
 #endif
 #endif /* _LINUX_VIP_LINK_H */
