@@ -205,12 +205,12 @@ static int __init perf_helper_init(void)
 	entry = proc_create("perflock_records", 0664, NULL,
 			    &perflock_records_ops);
 	if (!entry)
-		pr_err("%s: create perflock_records node failed\n");
+		pr_err("%s: create perflock_records node failed\n", __func__);
 
 #ifdef CONFIG_BOOTUP_RECLAIM
         global_reclaim_entry = proc_create("global_reclaim", 0664, NULL, &global_reclaim_ops);
         if (!global_reclaim_entry)
-                printk(KERN_ERR "%s: create global_reclaim node failed\n");
+                printk(KERN_ERR "%s: create global_reclaim node failed\n", __func__);
 #endif
 
 	return 0;

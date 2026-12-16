@@ -691,8 +691,18 @@ config GPIO_TESTING_MODE
 	help
 	  Enable driver for a simple testing mode detection
 
+config PERF_HELPER
+	bool "Performance helper (/proc/perflock_records)"
+	depends on PROC_FS
+	default n
+	help
+	  Records perf-lock messages written by userspace into a ring buffer
+	  readable from /proc/perflock_records, and optionally (with
+	  BOOTUP_RECLAIM) exposes /proc/global_reclaim.
+
 config BOOTUP_RECLAIM
         bool "bootup reclaim"
+        depends on PERF_HELPER && MEMCG
         default n
         help
           reclaim global memory when bootup
