@@ -5759,6 +5759,18 @@ static bool sd_overutilized(struct sched_domain *sd)
 	return sd->shared->overutilized;
 }
 
+/*
+ * sheng sched_asymcap_boost: in a cross-cluster (SD_ASYM_CPUCAPACITY) domain,
+ * a non-min-capacity dst CPU balances as if the domain were overutilized, so
+ * the EAS "not overutilized => no balance" gate does not apply. Default 0
+ * (sysctl off) keeps sd_overutilized() semantics unchanged.
+ */
+static inline bool sd_overutilized_asymcap(struct sched_domain *sd, int cpu)
+{
+	return sd_overutilized(sd) ||
+	       ((sd->flags & SD_ASYM_CPUCAPACITY) && ASYMCAP_BOOST(cpu));
+}
+
 static void set_sd_overutilized(struct sched_domain *sd)
 {
 	trace_sched_overutilized(sd, sd->shared->overutilized, true);
@@ -9187,7 +9199,7 @@ int can_migrate_task(struct task_struct *p, struct lb_env *env)
 	if (static_branch_unlikely(&sched_energy_present)) {
 		struct root_domain *rd = env->dst_rq->rd;
 
-		if ((rcu_dereference(rd->pd) && !sd_overutilized(env->sd)) &&
+		if ((rcu_dereference(rd->pd) && !sd_overutilized_asymcap(env->sd, env->dst_cpu)) &&
 		    env->idle == CPU_NEWLY_IDLE && !env->prefer_spread &&
 		    !task_in_related_thread_group(p)) {
 			long util_cum_dst, util_cum_src;
@@ -10752,7 +10764,8 @@ static struct sched_group *find_busiest_group(struct lb_env *env)
 	if (static_branch_unlikely(&sched_energy_present)) {
 		struct root_domain *rd = env->dst_rq->rd;
 
-		if (rcu_dereference(rd->pd) && !sd_overutilized(env->sd)) {
+		if (rcu_dereference(rd->pd) &&
+		    !sd_overutilized_asymcap(env->sd, env->dst_cpu)) {
 			int cpu_local, cpu_busiest;
 			unsigned long capacity_local, capacity_busiest;
 
@@ -11648,7 +11661,7 @@ static void rebalance_domains(struct rq *rq, enum cpu_idle_type idle)
 		}
 		max_cost += sd->max_newidle_lb_cost;
 
-		if (!sd_overutilized(sd) && !prefer_spread_on_idle(cpu,
+		if (!sd_overutilized_asymcap(sd, cpu) && !prefer_spread_on_idle(cpu,
 					idle == CPU_NEWLY_IDLE))
 			continue;
 
