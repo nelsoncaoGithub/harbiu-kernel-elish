@@ -45,10 +45,12 @@ enum MIGT_TASK_TYPE {
 	GAME_SUPER_TASK,
 	MIGT_MINOR_TASK,
 	MI_VIP_TASK,
+	XR_VIP_TASK,	/* set by xr_fbt nr7 schedType=2 (VIP); independent of game mode */
 	GAME_TASK_LEVELS
 };
 
 #define MASK_MI_VTASK	(1 << MI_VIP_TASK)
+#define MASK_XR_VTASK	(1 << XR_VIP_TASK)
 #define MASK_STASK	(1 << GAME_SUPER_TASK)
 #define MASK_RTASK	((1 << GAME_QRENDER_TASK) | (1 << GAME_DQRENDER_TASK))
 #define MASK_VTASK	(MASK_STASK | MASK_RTASK | (1 << GAME_VIP_TASK))
@@ -96,6 +98,9 @@ static inline bool user_pkg(int uid)
 }
 
 void migt_monitor_init(struct task_struct *p);
+void migt_monitor_reinit(struct task_struct *p);
+void migt_set_xr_vip(struct task_struct *p);
+void migt_clear_xr_vip(struct task_struct *p);
 void migt_hook(struct task_struct *tsk, u64 delta, int cpu);
 bool pkg_enable(void);
 void update_pkg_load(struct task_struct *tsk, int cpu, int flag,
@@ -128,6 +133,9 @@ int fas_power_bias(struct task_struct *tsk);
 #else
 static inline void migt_hook(struct task_struct *tsk, u64 delta, int cpu) {}
 static inline void migt_monitor_init(struct task_struct *p) {}
+static inline void migt_monitor_reinit(struct task_struct *p) {}
+static inline void migt_set_xr_vip(struct task_struct *p) {}
+static inline void migt_clear_xr_vip(struct task_struct *p) {}
 static inline bool pkg_enable(void) { return false; }
 static inline void update_pkg_load(struct task_struct *tsk, int cpu, int flag,
 		u64 wallclock, u64 delta) {}

@@ -45,6 +45,7 @@
 #include <linux/cred.h>
 #include <linux/uidgid.h>
 #include <linux/printk.h>
+#include <linux/pkg_stat.h>	/* migt_set/clear_xr_vip */
 #include <linux/string.h>	/* memset；kstrtoint、clamp 在 4.19 的 linux/kernel.h */
 
 /* ------------------------------------------------------------------------ */
@@ -71,6 +72,10 @@ struct xr_qos_req {
 #define QOS_FLAGS(m)		((m) & 0xC0u)		/* 语义未知，原样存储 */
 #define QOS_LVL_LIMIT		11			/* [官方] 内核只拒绝 level >= 11 */
 #define QOS_SCHED_RT		1
+#define QOS_SCHED_VIP		2
+#define QOS_SCHED_INVALID	3	/* [官方] sheng nr7 对 schedType==3 返回 -EINVAL */
+#define QOS_LVL_ACT_MIN		6	/* [官方] sheng：level 6..10 才触发 RT/VIP */
+#define QOS_LVL_ACT_MAX		10
 
 /*
  * [官方] xr_qs：level 9 + RT 时 rt_priority = 99 - g_ui_prio/g_render_prio，
@@ -96,7 +101,8 @@ struct xr_qos_req {
  * qos_rt：总开关，默认 0。
  *   0：nr7 只校验并存储 qos_mask，返回 0，不改任何调度属性。
  *      对应官方 xr_qs 的 sched_enable==0（xr_qi 照常存储，xr_qs 不做事）。
- *   1：按 §5 的规则对 level 7..10 + RT 的线程设置 SCHED_RR rt_priority 1。
+ *   1：按 §5 的规则对 level 6..10 + RT 的线程设置 SCHED_RR rt_priority 1
+ *      （v3 起与 sheng 对齐：区间由 7..10 放宽为 6..10）。
  * 1 -> 0 时，立即把本驱动设置过 RT 的线程全部恢复（回滚开关，非官方行为，
  * 官方没有运行时回滚的需求；这里为了上线实测能一键撤销）。
  *
@@ -106,6 +112,14 @@ struct xr_qos_req {
  * 刷日志）。调小上限不会撤销已有的 RT，只影响之后的请求。
  */
 static int qos_rt;
+/*
+ * qos_vip：VIP 开关，默认 1（报告 44 §2.12.1）。
+ *   1：nr7 level 6..10 + schedType=2（VIP）时给线程置 migt 的 XR_VIP_TASK 位，
+ *      让 game_vip_task() 认它（fair.c 选核：中核起选、空闲核优先）。
+ *   0：VIP 分支退回 v2 的"只存储"行为。1 -> 0 时立即清掉本驱动置过的全部 VIP 位。
+ * 与 qos_rt 相互独立。
+ */
+static int qos_vip = 1;
 static int rt_per_uid_max = 4;
 static int debug;
 static bool xr_inited;	/* init 完成后才允许 qos_rt 回调去碰跟踪表 */
@@ -115,6 +129,8 @@ static atomic_t c_rt_set = ATOMIC_INIT(0);	/* 实际设置 RT 的次数 */
 static atomic_t c_rt_clr = ATOMIC_INIT(0);	/* 撤销本驱动 RT 记录的次数 */
 static atomic_t c_rt_foreign = ATOMIC_INIT(0);	/* 目标已是别人的 RT/DL，或已被别人改过 */
 static atomic_t c_rt_err = ATOMIC_INIT(0);	/* sched_setscheduler_nocheck 失败 */
+static atomic_t c_vip = ATOMIC_INIT(0);		/* 实际置 VIP 位的次数（新增置位或换线程） */
+static atomic_t c_vip_clr = ATOMIC_INIT(0);	/* 撤销本驱动 VIP 记录的次数 */
 static atomic_t c_rt_capped = ATOMIC_INIT(0);	/* 超过 rt_per_uid_max，只存储 */
 static atomic_t c_store_only = ATOMIC_INIT(0);	/* nr7 只存储、未改调度 */
 static atomic_t c_reject = ATOMIC_INIT(0);	/* 参数/权限/拷贝校验失败 */
@@ -148,6 +164,8 @@ module_param_cb(cnt_rt_set, &xr_cnt_ops, &c_rt_set, 0444);
 module_param_cb(cnt_rt_clr, &xr_cnt_ops, &c_rt_clr, 0444);
 module_param_cb(cnt_rt_foreign, &xr_cnt_ops, &c_rt_foreign, 0444);
 module_param_cb(cnt_rt_err, &xr_cnt_ops, &c_rt_err, 0444);
+module_param_cb(cnt_vip, &xr_cnt_ops, &c_vip, 0444);
+module_param_cb(cnt_vip_clr, &xr_cnt_ops, &c_vip_clr, 0444);
 module_param_cb(cnt_rt_capped, &xr_cnt_ops, &c_rt_capped, 0444);
 module_param_cb(cnt_store_only, &xr_cnt_ops, &c_store_only, 0444);
 module_param_cb(cnt_reject, &xr_cnt_ops, &c_reject, 0444);
@@ -211,6 +229,7 @@ struct xr_ent {
 	struct pid *pid;		/* PIDTYPE_PID；NULL 表示空槽 */
 	struct pid *tgid;		/* PIDTYPE_TGID，用于 nr8 按进程汇总 */
 	struct task_struct *task;	/* own_rt 时持有引用：被设 RT 的线程；否则 NULL */
+	struct task_struct *vtask;	/* 非 NULL = 本驱动给它置了 XR_VIP_TASK 位，持有引用 */
 	kuid_t uid;			/* 新建条目时目标线程的 uid，用于配额 */
 	u32 qos;			/* 最近一次 nr7 写入的完整 qos_mask */
 	int saved_policy;		/* own_rt 时：设 RT 前的 policy（NORMAL/BATCH/IDLE） */
@@ -366,6 +385,46 @@ static void xr_restore(struct xr_ent *e)
 }
 
 /*
+ * 撤销 VIP 记录：清掉 vtask 上的 XR_VIP_TASK 位并放引用。
+ * 按 task_struct（而不是 pid 当前映射的 task）清，理由同 xr_restore（S5）：
+ * 线程 exec 后 pid 映射变了，位仍在原 task_struct 上。线程已退出时清位无害
+ * （task_struct 被我们持有的引用钉住），所以不需要先判断存活。
+ * 这是清除 vtask 的唯一入口（xr_ent_free 也经由这里）。
+ */
+static void xr_vip_clear(struct xr_ent *e)
+{
+	struct task_struct *p = e->vtask;
+
+	if (!p)
+		return;
+	migt_clear_xr_vip(p);
+	e->vtask = NULL;
+	atomic_inc(&c_vip_clr);
+	put_task_struct(p);
+}
+
+/*
+ * [官方] sheng nr7 第 10 步：level 6..10 + schedType=2 -> set_vip_task_common
+ * （metis bit17，"调度优先 VIP"），不改 policy/prio。
+ * [适配] 4.19 没有 metis：置 migt 的 XR_VIP_TASK 位（pkg_stat.h），
+ *   game_vip_task() 开头认这一位，不受 migt_enable() 影响。不调用
+ *   mi_vip_task_req()：它最长 60 s、游戏模式下被忽略、还会污染 mi_dynamic_vip_num。
+ * 幂等：同一线程重复下发时重新置位一次（位被别的 migt 路径误清时能自愈）。
+ */
+static void xr_apply_vip(struct xr_ent *e, struct task_struct *p)
+{
+	if (e->vtask && e->vtask != p)
+		xr_vip_clear(e);	/* S5：pid 已因 exec 换了 task */
+
+	if (!e->vtask) {
+		get_task_struct(p);
+		e->vtask = p;
+		atomic_inc(&c_vip);
+	}
+	migt_set_xr_vip(p);
+}
+
+/*
  * [官方] xr_qs qos_set_callback：level 9/7/8/10 + RT。
  *   第一次时保存原 policy/prio，设 SCHED_RR|SCHED_RESET_ON_FORK，
  *   rt_priority = 1；只在"比当前更高"时才设（目标原本就是 RT 时不降不改）。
@@ -424,6 +483,7 @@ static int xr_apply_rt(struct xr_ent *e, struct task_struct *p, bool app)
 /* 调用方持有 xr_lock；不恢复调度（需要恢复的调用方先调 xr_restore） */
 static void xr_ent_free(struct xr_ent *e)
 {
+	xr_vip_clear(e);	/* 先清位再放 pid；无 vtask 时是空操作 */
 	if (e->own_rt) {
 		/* 防御：正常路径不会走到这里；只放引用，不改调度 */
 		put_task_struct(e->task);
@@ -435,8 +495,11 @@ static void xr_ent_free(struct xr_ent *e)
 	atomic_dec(&c_tracked);
 }
 
-/* 把所有 own_rt 线程恢复；drop=true 时顺带清空整张表（exit 用） */
-static void xr_restore_all(bool drop)
+/*
+ * rt=true：恢复所有 own_rt 线程；vip=true：清所有 VIP 位；
+ * drop=true 时顺带清空整张表（exit 用，此时 rt、vip 都应为 true）。
+ */
+static void xr_release_all(bool rt, bool vip, bool drop)
 {
 	struct xr_ent *e;
 	int i;
@@ -446,7 +509,10 @@ static void xr_restore_all(bool drop)
 		e = &xr_tbl[i];
 		if (!e->pid)
 			continue;
-		xr_restore(e);
+		if (rt)
+			xr_restore(e);
+		if (vip)
+			xr_vip_clear(e);
 		if (drop)
 			xr_ent_free(e);
 	}
@@ -462,6 +528,7 @@ static void xr_restore_all(bool drop)
  *   - own_rt 且 pid 当前映射的 task 不再是我们设 RT 的那个 task（线程已死，
  *     或因 exec 换了 pid，S5）：xr_restore。死线程只放引用；exec 后仍存活
  *     的线程若仍是本驱动设的状态，则恢复原 policy，不让 RT 遗留。
+ *   - vtask 同理：线程已死或 exec 换了 pid，清 XR_VIP_TASK 位并放引用。
  *   - pid 已无 task：释放条目。
  * 表空时不再重排，下一次新增条目时由 xr_ent_alloc 重新排队。
  */
@@ -482,6 +549,8 @@ static void xr_gc_fn(struct work_struct *work)
 		rcu_read_unlock();
 		if (e->own_rt && (cur != e->task || xr_task_gone(e->task)))
 			xr_restore(e);
+		if (e->vtask && (cur != e->vtask || xr_task_gone(e->vtask)))
+			xr_vip_clear(e);
 		if (!cur)
 			xr_ent_free(e);
 	}
@@ -514,7 +583,7 @@ static int xr_qos_rt_set(const char *val, const struct kernel_param *kp)
 	 * 命令行参数在 init 之前解析，那时表必为空，跳过。
 	 */
 	if (!v && READ_ONCE(xr_inited))
-		xr_restore_all(false);
+		xr_release_all(true, false, false);
 	return 0;
 }
 
@@ -523,7 +592,32 @@ static const struct kernel_param_ops xr_qos_rt_ops = {
 	.get = param_get_int,
 };
 module_param_cb(qos_rt, &xr_qos_rt_ops, &qos_rt, 0644);
-MODULE_PARM_DESC(qos_rt, "1: apply SCHED_RR prio 1 for nr7 level 7..10 + RT; 0: store only (default 0)");
+MODULE_PARM_DESC(qos_rt, "1: apply SCHED_RR prio 1 for nr7 level 6..10 + RT; 0: store only (default 0)");
+
+static int xr_qos_vip_set(const char *val, const struct kernel_param *kp)
+{
+	int v;
+	int ret;
+
+	ret = kstrtoint(val, 0, &v);
+	if (ret)
+		return ret;
+	if (v != 0 && v != 1)
+		return -EINVAL;
+
+	WRITE_ONCE(qos_vip, v);
+	/* 同 qos_rt：先写值再取锁，restore 之后 ioctl 读到的已是 0，不会再置位 */
+	if (!v && READ_ONCE(xr_inited))
+		xr_release_all(false, true, false);
+	return 0;
+}
+
+static const struct kernel_param_ops xr_qos_vip_ops = {
+	.set = xr_qos_vip_set,
+	.get = param_get_int,
+};
+module_param_cb(qos_vip, &xr_qos_vip_ops, &qos_vip, 0644);
+MODULE_PARM_DESC(qos_vip, "1: set migt XR_VIP_TASK for nr7 level 6..10 + VIP; 0: store only, clears existing (default 1)");
 
 /* ------------------------------------------------------------------------ */
 /* 目标解析与权限                                                            */
@@ -601,11 +695,16 @@ static int xr_resolve(pid_t tid, struct task_struct **out)
  *      后果：一个线程第一次因已是别人的 RT 而跳过，之后它降回 NORMAL，
  *      再收到同值时本驱动会给它设 RT，而官方不会）。
  *   2. level 0 -> RESET：restore_qos_sched。
- *   3. level 7..10 + RT -> RR rt_priority 1。
- *   4. UPDATE 到不需要 RT 的值（level<=6，或 schedType!=1）-> restore。
- *      [保守] 9/RT -> 6/VIP 官方是否先撤 RT 不明；这里一律撤销本驱动的 RT。
- *   5. level 1..6、VIP、schedType 0/3：只存储。
- * [官方] 内核侧只拒绝 level>=11；level 1/2、schedType 3 由库拒绝、内核接受。
+ *   3. level 6..10 + RT -> RR rt_priority 1（v3：区间与 sheng 对齐，原为 7..10）。
+ *   4. level 6..10 + VIP(schedType=2) -> 置 migt XR_VIP_TASK（qos_vip=1 时）。
+ *   5. UPDATE 到不需要 RT 的值（level<6，或 schedType!=1）-> 恢复原 policy；
+ *      不再需要 VIP 的值 -> 清 VIP 位。
+ *      [修正] 官方 RT->VIP 时只清了"已设 RT"标记却不恢复 policy，线程会一直停在
+ *      SCHED_RR；这里先 xr_restore 把 policy 还原，再置 VIP，不照抄该缺陷。
+ *   6. level 1..5、schedType 0：只存储。
+ * [官方] sheng 内核侧：level>10 或 schedType==3 -> -EINVAL（v2 沿用 piano 只拒
+ *   level>=11，并接受 schedType 3；v3 与 sheng 对齐）。
+ * 不对齐的差异（保留 v2）：同类重复设置按新 level 更新而非静默忽略。
  */
 static long xr_set_tid_qos(void __user *uarg)
 {
@@ -617,6 +716,8 @@ static long xr_set_tid_qos(void __user *uarg)
 	kuid_t tuid;
 	u32 lvl;
 	bool want_rt;
+	bool want_vip;
+	bool did;
 	bool app;
 	long ret;
 
@@ -635,6 +736,12 @@ static long xr_set_tid_qos(void __user *uarg)
 		goto out_log;
 	}
 
+	if (QOS_SCHED(req.qos) == QOS_SCHED_INVALID) {
+		atomic_inc(&c_reject);
+		ret = -EINVAL;
+		goto out_log;
+	}
+
 	ret = xr_resolve(req.tid, &p);
 	if (ret)
 		goto out_log;
@@ -647,7 +754,10 @@ static long xr_set_tid_qos(void __user *uarg)
 		goto out_put;
 	}
 
-	want_rt = QOS_SCHED(req.qos) == QOS_SCHED_RT && lvl >= 7 && lvl <= 10;
+	want_rt = QOS_SCHED(req.qos) == QOS_SCHED_RT &&
+		  lvl >= QOS_LVL_ACT_MIN && lvl <= QOS_LVL_ACT_MAX;
+	want_vip = QOS_SCHED(req.qos) == QOS_SCHED_VIP &&
+		   lvl >= QOS_LVL_ACT_MIN && lvl <= QOS_LVL_ACT_MAX;
 	app = !xr_uid_privileged(current_uid());
 	tuid = task_uid(p);
 
@@ -661,9 +771,10 @@ static long xr_set_tid_qos(void __user *uarg)
 			atomic_inc(&c_store_only);
 			goto out_unlock;
 		}
-		if (e->own_rt)
-			xr_restore(e);
-		else
+		did = e->own_rt || e->vtask;
+		xr_restore(e);		/* 无 own_rt 时是空操作 */
+		xr_vip_clear(e);
+		if (!did)
 			atomic_inc(&c_store_only);
 		e->qos = req.qos;	/* 低 4 位为 0；flags 位原样保留 */
 		if (!e->qos && !e->async)
@@ -678,15 +789,30 @@ static long xr_set_tid_qos(void __user *uarg)
 	}
 	e->qos = req.qos;
 
+	/*
+	 * RT 与 VIP 互斥。先撤销不再需要的一方（RT->VIP 时 xr_restore 还原 policy，
+	 * 修正官方缺陷），再设需要的一方。qos_rt / qos_vip 在锁内读取，配合
+	 * 参数回调"先写值、后取锁清理"的顺序，关闭后不会有新的设置漏进来。
+	 */
+	ret = 0;
+	did = false;
+	if (e->vtask && !(want_vip && READ_ONCE(qos_vip))) {
+		xr_vip_clear(e);
+		did = true;
+	}
 	if (want_rt && READ_ONCE(qos_rt)) {
 		ret = xr_apply_rt(e, p, app);
+		did = true;
 	} else if (e->own_rt && !want_rt) {
 		xr_restore(e);
-		ret = 0;
-	} else {
-		atomic_inc(&c_store_only);
-		ret = 0;
+		did = true;
 	}
+	if (want_vip && READ_ONCE(qos_vip)) {
+		xr_apply_vip(e, p);
+		did = true;
+	}
+	if (!did)
+		atomic_inc(&c_store_only);
 
 out_unlock:
 	mutex_unlock(&xr_lock);
@@ -696,9 +822,9 @@ out_put:
 	put_task_struct(p);
 out_log:
 	if (READ_ONCE(debug))
-		pr_info_ratelimited("nr7 caller=%d tid=%d qos=0x%x ret=%ld rt=%d\n",
+		pr_info_ratelimited("nr7 caller=%d tid=%d qos=0x%x ret=%ld rt=%d vip=%d\n",
 				    task_pid_nr(current), req.tid, req.qos, ret,
-				    READ_ONCE(qos_rt));
+				    READ_ONCE(qos_rt), READ_ONCE(qos_vip));
 	return ret;
 }
 
@@ -837,7 +963,7 @@ static long xr_set_async_binder(void __user *uarg)
 			e->async = 1;
 	} else if (e) {
 		e->async = 0;
-		if (!e->qos && !e->own_rt)
+		if (!e->qos && !e->own_rt && !e->vtask)
 			xr_ent_free(e);
 	}
 	mutex_unlock(&xr_lock);
@@ -953,8 +1079,8 @@ static int __init xr_fbt_init(void)
 	}
 	WRITE_ONCE(xr_inited, true);
 
-	pr_info("loaded: /dev/xr_fbt QoS nr7/8/9/11 (nr>=12 -ERANGE), qos_rt=%d rt_per_uid_max=%d table=%d\n",
-		READ_ONCE(qos_rt), READ_ONCE(rt_per_uid_max), XR_TBL_SIZE);
+	pr_info("loaded: /dev/xr_fbt QoS nr7/8/9/11 (nr>=12 -ERANGE), qos_rt=%d qos_vip=%d rt_per_uid_max=%d table=%d\n",
+		READ_ONCE(qos_rt), READ_ONCE(qos_vip), READ_ONCE(rt_per_uid_max), XR_TBL_SIZE);
 	return 0;
 }
 
@@ -968,7 +1094,7 @@ static void __exit xr_fbt_exit(void)
 	WRITE_ONCE(xr_inited, false);
 	misc_deregister(&xr_fbt_misc);
 	cancel_delayed_work_sync(&xr_gc_work);
-	xr_restore_all(true);
+	xr_release_all(true, true, true);
 	pr_info("unloaded\n");
 }
 
@@ -976,4 +1102,4 @@ module_init(xr_fbt_init);
 module_exit(xr_fbt_exit);
 
 MODULE_LICENSE("GPL");
-MODULE_DESCRIPTION("xr_fbt v2: official /dev/xr_fbt QoS ioctls (nr7/8/9/11) for 4.19");
+MODULE_DESCRIPTION("xr_fbt v2+: official /dev/xr_fbt QoS ioctls (nr7/8/9/11) for 4.19, sheng-aligned nr7");

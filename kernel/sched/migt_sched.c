@@ -603,6 +603,48 @@ int game_ip_task(struct task_struct *p)
 	return (p->pkg.migt.flag & MASK_ITASK);
 }
 
+/*
+ * XR_VIP_TASK: set/cleared by xr_fbt (/dev/xr_fbt nr7 schedType=2).  The flag
+ * word is also modified by migt itself with plain RMW; our own set/clear use
+ * a cmpxchg loop so they at least cannot lose each other.
+ */
+void migt_set_xr_vip(struct task_struct *p)
+{
+	u32 *f = (u32 *)&p->pkg.migt.flag;
+	u32 old, new;
+
+	do {
+		old = READ_ONCE(*f);
+		new = old | MASK_XR_VTASK;
+	} while (cmpxchg(f, old, new) != old);
+}
+EXPORT_SYMBOL(migt_set_xr_vip);
+
+void migt_clear_xr_vip(struct task_struct *p)
+{
+	u32 *f = (u32 *)&p->pkg.migt.flag;
+	u32 old, new;
+
+	do {
+		old = READ_ONCE(*f);
+		new = old & ~MASK_XR_VTASK;
+	} while (cmpxchg(f, old, new) != old);
+}
+EXPORT_SYMBOL(migt_clear_xr_vip);
+
+/*
+ * Global reset path (pkg_interface.c): re-init migt state but keep the xr_fbt
+ * VIP bit, whose lifetime is owned by xr_fbt, not by the migt monitor.
+ */
+void migt_monitor_reinit(struct task_struct *p)
+{
+	u32 keep = READ_ONCE(p->pkg.migt.flag) & MASK_XR_VTASK;
+
+	migt_monitor_init(p);
+	if (keep)
+		migt_set_xr_vip(p);
+}
+
 int __game_vip_task(struct task_struct *p)
 {
 	if (!migt_enable())
@@ -625,6 +667,9 @@ int game_super_task(struct task_struct *p)
 int game_vip_task(struct task_struct *p)
 {
 	unsigned long boost_end = p->pkg.migt.boost_end;
+
+	if (p->pkg.migt.flag & MASK_XR_VTASK)
+		return 1;
 
 	if (!migt_enable()) {
 		if (mi_time_before(jiffies, boost_end)) {
