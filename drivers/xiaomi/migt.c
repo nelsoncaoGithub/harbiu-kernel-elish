@@ -340,6 +340,7 @@ static inline void reset_affinity_list_zero(enum CLUSTER_AFFINITY type)
 		break;
 	}
 }
+static bool cluaff_write_allowed(const char *what);
 static int set_clus_affinity_uidlist(const char *buf,
 				     const struct kernel_param *kp)
 {
@@ -349,6 +350,9 @@ static int set_clus_affinity_uidlist(const char *buf,
 	bool need_clean = false;
 	bool delete = false;
 	enum CLUSTER_AFFINITY type;
+
+	if (!cluaff_write_allowed(kp->name))
+		return 0;
 
 	len = strlen(kp->name);
 	if (strnstr(kp->name, "add_lclus_affinity_uidlist", len))
@@ -491,6 +495,246 @@ module_param_cb(show_mclus_affinity_uidlist, &param_ops_clus_affinity_uidlist,
 		NULL, 0644);
 module_param_cb(show_bclus_affinity_uidlist, &param_ops_clus_affinity_uidlist,
 		NULL, 0644);
+
+/*
+ * cluaff_control（sheng metis，默认 1）：为 1 时，rebind_task 与 clus_affinity_uidlist
+ * 的写入线程 comm 必须含 "PowerKeeper"（区分大小写），否则打印后丢弃并返回 0
+ * （报告 61 §5.1）。/sys/module/{migt,metis}/parameters/cluaff_control 是同一个变量。
+ */
+int cluaff_control = 1;
+module_param(cluaff_control, int, 0644);
+EXPORT_SYMBOL(cluaff_control);
+
+static bool cluaff_write_allowed(const char *what)
+{
+	if (!READ_ONCE(cluaff_control))
+		return true;
+	if (strnstr(current->comm, "PowerKeeper", sizeof(current->comm)))
+		return true;
+	pr_warn_ratelimited("migt: %s denied for comm=%s (cluaff_control=1)\n",
+			    what, current->comm);
+	return false;
+}
+
+/*
+ * rebind_task：按 tid 把线程绑到簇（lit/mid/big = 1/2/3，与 uid 名单同一套
+ * cluster_affinity_cpumask）。生效点是 select_task_rq()（minor_window_task() /
+ * get_minor_window_cpumask()，与 uid 名单同一机制：唤醒/fork 时改写
+ * cpus_allowed 并把原 mask 存进 pkg.migt.cpus_allowed，取消绑定或应用自己
+ * sched_setaffinity 时以后者还原）。tid 必须 < 32768（sheng 的位图上限，与
+ * 本机 pid_max 相同），一次最多 5 个，用 ':' 分隔。
+ */
+#define REBIND_TID_MAX		32768
+#define REBIND_REQ_MAX		5
+
+static DECLARE_BITMAP(rebind_llist, REBIND_TID_MAX);
+static DECLARE_BITMAP(rebind_mlist, REBIND_TID_MAX);
+static DECLARE_BITMAP(rebind_blist, REBIND_TID_MAX);
+static DEFINE_SPINLOCK(rebind_lock);
+static unsigned int rebind_nr;	/* 三张表里的总个数，热路径用它快速跳过 */
+
+static unsigned long *rebind_map(enum CLUSTER_AFFINITY type)
+{
+	switch (type) {
+	case CAFFINITY_LITTLE_LIST:
+		return rebind_llist;
+	case CAFFINITY_MID_LIST:
+		return rebind_mlist;
+	case CAFFINITY_BIG_LIST:
+		return rebind_blist;
+	default:
+		return NULL;
+	}
+}
+
+/* 调用方持有 rebind_lock */
+static void rebind_recount(void)
+{
+	WRITE_ONCE(rebind_nr, bitmap_weight(rebind_llist, REBIND_TID_MAX) +
+			      bitmap_weight(rebind_mlist, REBIND_TID_MAX) +
+			      bitmap_weight(rebind_blist, REBIND_TID_MAX));
+}
+
+enum CLUSTER_AFFINITY mi_rebind_task_type(int tid)
+{
+	if (likely(!READ_ONCE(rebind_nr)) || unlikely((unsigned int)tid >= REBIND_TID_MAX))
+		return 0;
+
+	if (test_bit(tid, rebind_blist))
+		return CAFFINITY_BIG_LIST;
+	if (test_bit(tid, rebind_mlist))
+		return CAFFINITY_MID_LIST;
+	if (test_bit(tid, rebind_llist))
+		return CAFFINITY_LITTLE_LIST;
+	return 0;
+}
+EXPORT_SYMBOL(mi_rebind_task_type);
+
+/* sched_exit()：线程退出即清表，防止 tid 复用后绑到无关线程 */
+void mi_rebind_task_exit(struct task_struct *p)
+{
+	unsigned long flags;
+	int tid = p->pid;
+
+	if (likely(!READ_ONCE(rebind_nr)) || (unsigned int)tid >= REBIND_TID_MAX)
+		return;
+
+	spin_lock_irqsave(&rebind_lock, flags);
+	clear_bit(tid, rebind_llist);
+	clear_bit(tid, rebind_mlist);
+	clear_bit(tid, rebind_blist);
+	rebind_recount();
+	spin_unlock_irqrestore(&rebind_lock, flags);
+}
+
+static bool rebind_tid_valid(unsigned int tid)
+{
+	struct task_struct *p;
+	bool ok;
+
+	rcu_read_lock();
+	p = find_task_by_pid_ns(tid, &init_pid_ns);
+	ok = p && !(p->flags & (PF_KTHREAD | PF_EXITING));
+	rcu_read_unlock();
+
+	return ok;
+}
+
+/* name: add_/del_rebind_task_{lit,mid,big} 或 reset_rebind_task / show_ */
+static int rebind_parse_name(const char *name, enum CLUSTER_AFFINITY *type)
+{
+	const char *suffix;
+	int op;
+
+	*type = 0;
+	if (!strcmp(name, "reset_rebind_task"))
+		return 2;
+
+	if (!strncmp(name, "add_rebind_task_", 16)) {
+		op = 0;
+		suffix = name + 16;
+	} else if (!strncmp(name, "del_rebind_task_", 16)) {
+		op = 1;
+		suffix = name + 16;
+	} else if (!strncmp(name, "show_rebind_task_", 17)) {
+		op = 3;
+		suffix = name + 17;
+	} else {
+		return -EINVAL;
+	}
+
+	if (!strcmp(suffix, "lit"))
+		*type = CAFFINITY_LITTLE_LIST;
+	else if (!strcmp(suffix, "mid"))
+		*type = CAFFINITY_MID_LIST;
+	else if (!strcmp(suffix, "big"))
+		*type = CAFFINITY_BIG_LIST;
+	else
+		return -EINVAL;
+
+	return op;
+}
+
+static int set_rebind_task(const char *buf, const struct kernel_param *kp)
+{
+	unsigned int tids[REBIND_REQ_MAX];
+	enum CLUSTER_AFFINITY type, t;
+	char tmp[REBIND_REQ_MAX * 12];
+	char *s, *tok;
+	unsigned long flags;
+	int op, n = 0, i;
+
+	op = rebind_parse_name(kp->name, &type);
+	if (op < 0 || op == 3)
+		return op < 0 ? op : 0;
+
+	if (!cluaff_write_allowed(kp->name))
+		return 0;
+
+	if (op == 2) {		/* reset_rebind_task */
+		spin_lock_irqsave(&rebind_lock, flags);
+		bitmap_zero(rebind_llist, REBIND_TID_MAX);
+		bitmap_zero(rebind_mlist, REBIND_TID_MAX);
+		bitmap_zero(rebind_blist, REBIND_TID_MAX);
+		rebind_recount();
+		spin_unlock_irqrestore(&rebind_lock, flags);
+		return 0;
+	}
+
+	if (strlcpy(tmp, buf, sizeof(tmp)) >= sizeof(tmp)) {
+		pr_info("req too many rebind tasks\n");
+		return -EINVAL;
+	}
+	s = strim(tmp);
+	while ((tok = strsep(&s, ":")) != NULL) {
+		if (n >= REBIND_REQ_MAX) {
+			pr_info("req too many rebind tasks\n");
+			return -EINVAL;
+		}
+		if (kstrtouint(tok, 0, &tids[n]) || !tids[n] ||
+		    tids[n] >= REBIND_TID_MAX)
+			return -EINVAL;
+		n++;
+	}
+	if (!n)
+		return -EINVAL;
+
+	for (i = 0; i < n; i++) {
+		if (op == 0 && !rebind_tid_valid(tids[i])) {
+			if (tsched_debug)
+				pr_info("rebind: tid %u gone, skip\n", tids[i]);
+			continue;
+		}
+		spin_lock_irqsave(&rebind_lock, flags);
+		if (op == 0) {
+			/* 一个 tid 只属于一张表（与 uid 名单一致） */
+			for (t = CAFFINITY_LITTLE_LIST; t < CLUSTER_AFFINITY_TYPES; t++)
+				clear_bit(tids[i], rebind_map(t));
+			set_bit(tids[i], rebind_map(type));
+		} else {
+			clear_bit(tids[i], rebind_map(type));
+		}
+		rebind_recount();
+		spin_unlock_irqrestore(&rebind_lock, flags);
+	}
+
+	return 0;
+}
+
+static int get_rebind_task(char *buf, const struct kernel_param *kp)
+{
+	enum CLUSTER_AFFINITY type;
+	unsigned long *map;
+	int cnt = 0, bit;
+
+	if (rebind_parse_name(kp->name, &type) != 3 || !(map = rebind_map(type)))
+		return scnprintf(buf, PAGE_SIZE, "need show_rebind_task_[lit|mid|big]\n");
+
+	for_each_set_bit(bit, map, REBIND_TID_MAX) {
+		if (cnt >= PAGE_SIZE - 8)
+			break;
+		cnt += scnprintf(buf + cnt, PAGE_SIZE - cnt, "%u ", bit);
+	}
+	cnt += scnprintf(buf + cnt, PAGE_SIZE - cnt, "\n");
+	return cnt;
+}
+
+const struct kernel_param_ops param_ops_rebind_task = {
+	.set = set_rebind_task,
+	.get = get_rebind_task,
+};
+EXPORT_SYMBOL(param_ops_rebind_task);
+
+module_param_cb(add_rebind_task_lit, &param_ops_rebind_task, NULL, 0644);
+module_param_cb(add_rebind_task_mid, &param_ops_rebind_task, NULL, 0644);
+module_param_cb(add_rebind_task_big, &param_ops_rebind_task, NULL, 0644);
+module_param_cb(del_rebind_task_lit, &param_ops_rebind_task, NULL, 0644);
+module_param_cb(del_rebind_task_mid, &param_ops_rebind_task, NULL, 0644);
+module_param_cb(del_rebind_task_big, &param_ops_rebind_task, NULL, 0644);
+module_param_cb(show_rebind_task_lit, &param_ops_rebind_task, NULL, 0644);
+module_param_cb(show_rebind_task_mid, &param_ops_rebind_task, NULL, 0644);
+module_param_cb(show_rebind_task_big, &param_ops_rebind_task, NULL, 0644);
+module_param_cb(reset_rebind_task, &param_ops_rebind_task, NULL, 0644);
 
 enum CLUSTER_AFFINITY mi_uid_type(int uid)
 {

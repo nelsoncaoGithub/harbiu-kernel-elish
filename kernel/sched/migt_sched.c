@@ -714,7 +714,8 @@ int minor_window_task(struct task_struct *p)
 {
 	int uid = from_kuid(&init_user_ns, task_uid(p));
 
-	return is_minor_window_app(uid) || mi_uid_type(uid);
+	return is_minor_window_app(uid) || mi_uid_type(uid) ||
+	       mi_rebind_task_type(p->pid);
 }
 
 bool get_minor_window_cpumask(struct task_struct *p, cpumask_t *cpumask)
@@ -724,6 +725,13 @@ bool get_minor_window_cpumask(struct task_struct *p, cpumask_t *cpumask)
 
 	if (unlikely(!cpumask || !cluster_core_init_suc))
 		return false;
+
+	/* tid-level rebind is more specific than the uid-level lists */
+	clus_affinity = mi_rebind_task_type(p->pid);
+	if (clus_affinity) {
+		cpumask_copy(cpumask, &cluster_affinity_cpumask[clus_affinity]);
+		return true;
+	}
 
 	if (is_minor_window_app(uid)) {
 		cpumask_copy(cpumask, cpu_possible_mask);

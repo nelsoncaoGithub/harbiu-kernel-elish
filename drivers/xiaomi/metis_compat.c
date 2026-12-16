@@ -154,7 +154,8 @@ module_param_named(mi_link_enable, metis_mi_link_enable, int, 0644);
 #endif
 int metis_mi_lock_blocked_pid;
 module_param_named(mi_lock_blocked_pid, metis_mi_lock_blocked_pid, int, 0644);
-METIS_INT(cluaff_control, 0);
+/* cluaff_control 在 migt.c（默认 1，与 sheng 一致），这里是同一个变量 */
+module_param(cluaff_control, int, 0644);
 /* 冷启动唤醒窗口开关，实现在 kernel/sched/coldstart.c、rt.c（默认与 sheng 一致：0 / 1） */
 module_param(metis_wakeup_enable, int, 0644);
 module_param(metis_rtg_wakeup_enable, int, 0644);
@@ -189,16 +190,18 @@ METIS_STR(show_lclus_affinity_uidlist);
 METIS_STR(show_mclus_affinity_uidlist);
 METIS_STR(show_bclus_affinity_uidlist);
 METIS_STR(reset_clus_affinity_uidlist);
-METIS_STR(add_rebind_task_lit);
-METIS_STR(add_rebind_task_mid);
-METIS_STR(add_rebind_task_big);
-METIS_STR(del_rebind_task_lit);
-METIS_STR(del_rebind_task_mid);
-METIS_STR(del_rebind_task_big);
-METIS_STR(show_rebind_task_lit);
-METIS_STR(show_rebind_task_mid);
-METIS_STR(show_rebind_task_big);
-METIS_STR(reset_rebind_task);
+/* rebind_task：与 migt 是同一份实现（drivers/xiaomi/migt.c，param_ops_rebind_task），
+ * 这里只是让 /sys/module/metis/parameters/ 下也有同名节点（sheng 的 PowerKeeper 写这里） */
+module_param_cb(add_rebind_task_lit, &param_ops_rebind_task, NULL, 0644);
+module_param_cb(add_rebind_task_mid, &param_ops_rebind_task, NULL, 0644);
+module_param_cb(add_rebind_task_big, &param_ops_rebind_task, NULL, 0644);
+module_param_cb(del_rebind_task_lit, &param_ops_rebind_task, NULL, 0644);
+module_param_cb(del_rebind_task_mid, &param_ops_rebind_task, NULL, 0644);
+module_param_cb(del_rebind_task_big, &param_ops_rebind_task, NULL, 0644);
+module_param_cb(show_rebind_task_lit, &param_ops_rebind_task, NULL, 0644);
+module_param_cb(show_rebind_task_mid, &param_ops_rebind_task, NULL, 0644);
+module_param_cb(show_rebind_task_big, &param_ops_rebind_task, NULL, 0644);
+module_param_cb(reset_rebind_task, &param_ops_rebind_task, NULL, 0644);
 
 /* sheng 里 clear_persist_vip_task 是 0200（只写）；这里只存 */
 static int clear_persist_vip_task;

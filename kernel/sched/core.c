@@ -2294,11 +2294,15 @@ int select_task_rq(struct task_struct *p, int cpu, int sd_flags, int wake_flags,
 	bool minor_wtask = minor_window_task(p);
 	cpumask_t minor_window_cpumask;
 
-	if (minor_wtask && !(p->pkg.migt.flag & MINOR_TASK)) {
-		p->pkg.migt.flag |= MINOR_TASK;
-		cpumask_copy(&p->pkg.migt.cpus_allowed, &p->cpus_allowed);
+	if (minor_wtask) {
+		if (!(p->pkg.migt.flag & MINOR_TASK)) {
+			p->pkg.migt.flag |= MINOR_TASK;
+			cpumask_copy(&p->pkg.migt.cpus_allowed, &p->cpus_allowed);
+		}
 
-		if (get_minor_window_cpumask(p, &minor_window_cpumask)) {
+		/* also follows a rebind to another cluster while still managed */
+		if (get_minor_window_cpumask(p, &minor_window_cpumask) &&
+		    !cpumask_equal(&p->cpus_allowed, &minor_window_cpumask)) {
 			cpumask_copy(&p->cpus_allowed, &minor_window_cpumask);
 			p->nr_cpus_allowed = cpumask_weight(&minor_window_cpumask);
 		}
@@ -5785,7 +5789,8 @@ long sched_setaffinity(pid_t pid, const struct cpumask *in_mask)
 
 #ifdef CONFIG_PACKAGE_RUNTIME_INFO
 	if (minor_window_task(p)) {
-		retval = -EPERM;
+		/* sheng swallows the app affinity of a rebound tid (skip=1 -> 0) */
+		retval = mi_rebind_task_type(p->pid) ? 0 : -EPERM;
 		cpuset_cpus_allowed(p, cpus_allowed);
 		cpumask_and(new_mask, in_mask, cpus_allowed);
 		cpumask_andnot(&allowed_mask, new_mask, cpu_isolated_mask);
@@ -9006,6 +9011,7 @@ void sched_exit(struct task_struct *p)
 
 	sched_set_group_id(p, 0);
 	coldstart_task_exit(p);
+	mi_rebind_task_exit(p);
 
 	rq = task_rq_lock(p, &rf);
 

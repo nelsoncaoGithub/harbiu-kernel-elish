@@ -151,6 +151,12 @@ void update_freq_limit(u64 target_ns);
 int migt_enable(void);
 int glk_enable(void);
 enum CLUSTER_AFFINITY mi_uid_type(int uid);
+/* tid-level cluster binding (add_rebind_task_*), 0 = not bound */
+enum CLUSTER_AFFINITY mi_rebind_task_type(int tid);
+void mi_rebind_task_exit(struct task_struct *p);
+struct kernel_param_ops;
+extern const struct kernel_param_ops param_ops_rebind_task;
+extern int cluaff_control;
 void glk_maxfreq_break(bool val);
 void glk_minfreq_break(bool val);
 void glk_force_maxfreq_break(bool val);
@@ -186,7 +192,9 @@ static inline void reset_render_info(enum RENDER_TYPE type) {}
 static inline void update_render_info(struct task_struct *tsk, enum RENDER_TYPE type) {}
 static inline int migt_enable(void) {return 0; }
 static inline int glk_enable(void) {return 0; }
-enum CLUSTER_AFFINITY mi_uid_type(int uid) {return 0; }
+static inline enum CLUSTER_AFFINITY mi_uid_type(int uid) {return 0; }
+static inline enum CLUSTER_AFFINITY mi_rebind_task_type(int tid) {return 0; }
+static inline void mi_rebind_task_exit(struct task_struct *p) {}
 static inline int fas_power_bias(struct task_struct *tsk) {return 0; }
 static inline void glk_maxfreq_break(bool val) {}
 static inline void glk_minfreq_break(bool val) {}
