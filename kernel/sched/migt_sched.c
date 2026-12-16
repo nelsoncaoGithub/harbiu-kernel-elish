@@ -639,7 +639,40 @@ int game_super_task(struct task_struct *p)
 	return 0;
 }
 
-int game_vip_task(struct task_struct *p)
+void vip_link_set(struct task_struct *p, unsigned long expire_jiffies)
+{
+	long old, new = expire_jiffies ? (long)expire_jiffies : 1;
+
+	do {
+		old = atomic_long_read(&p->pkg.migt.vip_link_expire);
+		/* keep the later expiry */
+		if (old && time_after((unsigned long)old, (unsigned long)new))
+			return;
+	} while (atomic_long_cmpxchg(&p->pkg.migt.vip_link_expire, old, new) != old);
+}
+EXPORT_SYMBOL(vip_link_set);
+
+void vip_link_clear(struct task_struct *p)
+{
+	atomic_long_set(&p->pkg.migt.vip_link_expire, 0);
+}
+EXPORT_SYMBOL(vip_link_clear);
+
+bool vip_link_task(struct task_struct *p)
+{
+	long e = atomic_long_read(&p->pkg.migt.vip_link_expire);
+
+	if (!e)
+		return false;
+	if (time_before(jiffies, (unsigned long)e))
+		return true;
+	atomic_long_cmpxchg(&p->pkg.migt.vip_link_expire, e, 0);
+	return false;
+}
+EXPORT_SYMBOL(vip_link_task);
+
+/* base VIP only: no inherited (link) VIP, so link VIP can never be re-propagated */
+int vip_task_base(struct task_struct *p)
 {
 	unsigned long boost_end = p->pkg.migt.boost_end;
 
@@ -661,6 +694,12 @@ int game_vip_task(struct task_struct *p)
 	}
 
 	return __game_vip_task(p);
+}
+EXPORT_SYMBOL(vip_task_base);
+
+int game_vip_task(struct task_struct *p)
+{
+	return vip_task_base(p) || vip_link_task(p);
 }
 
 static int is_minor_window_app(int uid)

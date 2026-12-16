@@ -83,6 +83,7 @@ struct package_runtime_info {
 		u32 migt_count;
 		enum MIGT_TASK_TYPE flag;
 		atomic_t xr_vip;	/* XR_VIP_SRC_* mask; lockless, own word */
+		atomic_long_t vip_link_expire;	/* inherited (link) VIP, jiffies; 0 = none */
 		u32 wake_render;
 		unsigned long boost_end;
 		u64 run_times;
@@ -103,6 +104,7 @@ static inline bool user_pkg(int uid)
 }
 
 void migt_monitor_init(struct task_struct *p);
+int vip_task_base(struct task_struct *p);
 void migt_set_xr_vip(struct task_struct *p, int src);
 void migt_clear_xr_vip(struct task_struct *p, int src);
 void migt_hook(struct task_struct *tsk, u64 delta, int cpu);
@@ -116,6 +118,25 @@ int get_cur_render_uid(void);
 int game_task(struct task_struct *tsk);
 int game_ip_task(struct task_struct *tsk);
 int game_vip_task(struct task_struct *tsk);
+
+/*
+ * Inherited ("link") VIP: a task temporarily promoted because a VIP waits on it
+ * (binder server thread, lock owner).  Kept apart from the "base" VIP
+ * (vip_task_base(): xr_fbt / metis / game / mi_viptask) so that link VIP is never
+ * used as the source of further inheritance.  game_vip_task() = base || link.
+ * expire is an absolute jiffies value; 0 means none.  Out of line (task_struct is
+ * incomplete in this header), defined in kernel/sched/migt_sched.c.
+ */
+void vip_link_set(struct task_struct *p, unsigned long expire_jiffies);
+void vip_link_clear(struct task_struct *p);
+bool vip_link_task(struct task_struct *p);	/* true while unexpired; expired mark cleaned here */
+
+#ifdef CONFIG_METIS_COMPAT
+/* sheng metis parameters vip_link_enable / mi_link_enable / mi_lock_blocked_pid */
+extern int metis_vip_link_enable;
+extern int metis_mi_link_enable;
+extern int metis_mi_lock_blocked_pid;	/* diagnostic, written by the link code */
+#endif
 int game_super_task(struct task_struct *tsk);
 int minor_window_task(struct task_struct *tsk);
 int is_render_thread(struct task_struct *tsk);
@@ -137,6 +158,7 @@ int fas_power_bias(struct task_struct *tsk);
 #else
 static inline void migt_hook(struct task_struct *tsk, u64 delta, int cpu) {}
 static inline void migt_monitor_init(struct task_struct *p) {}
+static inline int vip_task_base(struct task_struct *p) { return 0; }
 static inline void migt_set_xr_vip(struct task_struct *p, int src) {}
 static inline void migt_clear_xr_vip(struct task_struct *p, int src) {}
 static inline bool pkg_enable(void) { return false; }
@@ -149,6 +171,9 @@ static inline int get_cur_render_uid(void) {return -EPERM; }
 static inline int game_task(struct task_struct *tsk) {return 0; }
 static inline int game_ip_task(struct task_struct *tsk) {return 0; }
 static inline int game_vip_task(struct task_struct *tsk) {return 0; }
+static inline void vip_link_set(struct task_struct *p, unsigned long expire_jiffies) {}
+static inline void vip_link_clear(struct task_struct *p) {}
+static inline bool vip_link_task(struct task_struct *p) { return false; }
 static inline int game_super_task(struct task_struct *tsk) {return 0; }
 static inline int minor_window_task(struct task_struct *tsk) {return 0; }
 static inline void game_load_update(struct task_struct *tsk, u64 delta, int cpu) {}

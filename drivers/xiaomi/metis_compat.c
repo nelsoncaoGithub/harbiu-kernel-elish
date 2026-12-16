@@ -88,9 +88,18 @@ METIS_INT(thermal_break_enable, 0);
 METIS_INT(is_break_enable, 0);
 METIS_INT(suspend_vip_enable, 0);
 METIS_INT(common_persist_vip_task, 0);
-METIS_INT(vip_link_enable, 0);
-METIS_INT(mi_link_enable, 0);
-METIS_INT(mi_lock_blocked_pid, 0);
+/*
+ * 导出给 vip_link（binder/锁 VIP 继承）使用，绑定到同名参数。
+ * mi_link_enable、mi_lock_blocked_pid：sheng metis.ko 里是 .bss 的 uint，默认 0【确认】。
+ * vip_link_enable：sheng 用自定义 param_ops_vip_link 且 __param 的 arg 为空，
+ *   没有可读的存储变量，默认值查不到；按"全链路通"取 1【推断】。
+ */
+int metis_vip_link_enable = 1;
+module_param_named(vip_link_enable, metis_vip_link_enable, int, 0644);
+int metis_mi_link_enable;
+module_param_named(mi_link_enable, metis_mi_link_enable, int, 0644);
+int metis_mi_lock_blocked_pid;
+module_param_named(mi_lock_blocked_pid, metis_mi_lock_blocked_pid, int, 0644);
 METIS_INT(cluaff_control, 0);
 METIS_INT(metis_wakeup_enable, 0);
 METIS_INT(metis_rtg_wakeup_enable, 1);

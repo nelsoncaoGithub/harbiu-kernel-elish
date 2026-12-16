@@ -271,6 +271,7 @@ void init_task_runtime_info(struct task_struct *tsk)
 #endif
 		migt_monitor_init(tsk);
 		atomic_set(&tsk->pkg.migt.xr_vip, 0);	/* fork: do not inherit */
+		atomic_long_set(&tsk->pkg.migt.vip_link_expire, 0);
 	}
 }
 EXPORT_SYMBOL(init_task_runtime_info);
