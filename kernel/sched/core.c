@@ -5089,6 +5089,7 @@ static int __sched_setscheduler(struct task_struct *p,
 	struct rq_flags rf;
 	int reset_on_fork;
 	int queue_flags = DEQUEUE_SAVE | DEQUEUE_MOVE | DEQUEUE_NOCLOCK;
+	struct sched_attr keep_attr;
 	struct rq *rq;
 
 	/* The pi code expects interrupts enabled */
@@ -5103,6 +5104,33 @@ recheck:
 
 		if (!valid_policy(policy))
 			return -EINVAL;
+	}
+
+	/*
+	 * SCHED_FLAG_KEEP_PARAMS: the caller does not supply nice/rt_priority/
+	 * deadline parameters (userspace leaves them zero), so substitute the
+	 * task's current ones. Otherwise a RT task would fail the
+	 * rt_policy() != (sched_priority != 0) check below. __setscheduler()
+	 * leaves the params untouched for this flag, only uclamp is updated.
+	 * Parameters changes can't change the class, so pin the policy too.
+	 */
+	if (attr->sched_flags & SCHED_FLAG_KEEP_PARAMS) {
+		if (attr != &keep_attr)
+			keep_attr = *attr;
+		if (policy != p->policy)
+			policy = oldpolicy = p->policy;
+		keep_attr.sched_policy = policy;
+		keep_attr.sched_nice = task_nice(p);
+		keep_attr.sched_priority = p->rt_priority;
+		if (dl_policy(policy)) {
+			keep_attr.sched_runtime = p->dl.dl_runtime;
+			keep_attr.sched_deadline = p->dl.dl_deadline;
+			keep_attr.sched_period = p->dl.dl_period;
+			keep_attr.sched_flags |= p->dl.flags;
+		}
+		attr = &keep_attr;
+		newprio = dl_policy(policy) ? MAX_DL_PRIO - 1 :
+			  MAX_RT_PRIO - 1 - attr->sched_priority;
 	}
 
 	if (attr->sched_flags & ~(SCHED_FLAG_ALL | SCHED_FLAG_SUGOV))
