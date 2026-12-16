@@ -600,38 +600,21 @@ static bool rebind_tid_valid(unsigned int tid)
 	return ok;
 }
 
-/* name: add_/del_rebind_task_{lit,mid,big} 或 reset_rebind_task / show_ */
-static int rebind_parse_name(const char *name, enum CLUSTER_AFFINITY *type)
+/*
+ * 参数的 op/type 编码在 kp->arg 里（REBIND_ARG，见 pkg_stat.h），不看
+ * kp->name：内置模块的 name 带 "migt." / "metis." 前缀，且两个目录共用本 ops。
+ * 返回 op（0 add / 1 del / 2 reset / 3 show），*type 为 lit/mid/big 或 0。
+ */
+static int rebind_parse_arg(const struct kernel_param *kp,
+			    enum CLUSTER_AFFINITY *type)
 {
-	const char *suffix;
-	int op;
+	unsigned long code = (unsigned long)kp->arg;
+	int op = (code >> 4) & 0xf;
 
-	*type = 0;
-	if (!strcmp(name, "reset_rebind_task"))
-		return 2;
-
-	if (!strncmp(name, "add_rebind_task_", 16)) {
-		op = 0;
-		suffix = name + 16;
-	} else if (!strncmp(name, "del_rebind_task_", 16)) {
-		op = 1;
-		suffix = name + 16;
-	} else if (!strncmp(name, "show_rebind_task_", 17)) {
-		op = 3;
-		suffix = name + 17;
-	} else {
+	*type = code & 0xf;
+	if (!(code & REBIND_ARG_VALID) || op > 3 || *type >= CLUSTER_AFFINITY_TYPES ||
+	    (op != 2 && !*type))
 		return -EINVAL;
-	}
-
-	if (!strcmp(suffix, "lit"))
-		*type = CAFFINITY_LITTLE_LIST;
-	else if (!strcmp(suffix, "mid"))
-		*type = CAFFINITY_MID_LIST;
-	else if (!strcmp(suffix, "big"))
-		*type = CAFFINITY_BIG_LIST;
-	else
-		return -EINVAL;
-
 	return op;
 }
 
@@ -644,7 +627,7 @@ static int set_rebind_task(const char *buf, const struct kernel_param *kp)
 	unsigned long flags;
 	int op, n = 0, i;
 
-	op = rebind_parse_name(kp->name, &type);
+	op = rebind_parse_arg(kp, &type);
 	if (op < 0 || op == 3)
 		return op < 0 ? op : 0;
 
@@ -707,7 +690,7 @@ static int get_rebind_task(char *buf, const struct kernel_param *kp)
 	unsigned long *map;
 	int cnt = 0, bit;
 
-	if (rebind_parse_name(kp->name, &type) != 3 || !(map = rebind_map(type)))
+	if (rebind_parse_arg(kp, &type) != 3 || !(map = rebind_map(type)))
 		return scnprintf(buf, PAGE_SIZE, "need show_rebind_task_[lit|mid|big]\n");
 
 	for_each_set_bit(bit, map, REBIND_TID_MAX) {
@@ -725,16 +708,8 @@ const struct kernel_param_ops param_ops_rebind_task = {
 };
 EXPORT_SYMBOL(param_ops_rebind_task);
 
-module_param_cb(add_rebind_task_lit, &param_ops_rebind_task, NULL, 0644);
-module_param_cb(add_rebind_task_mid, &param_ops_rebind_task, NULL, 0644);
-module_param_cb(add_rebind_task_big, &param_ops_rebind_task, NULL, 0644);
-module_param_cb(del_rebind_task_lit, &param_ops_rebind_task, NULL, 0644);
-module_param_cb(del_rebind_task_mid, &param_ops_rebind_task, NULL, 0644);
-module_param_cb(del_rebind_task_big, &param_ops_rebind_task, NULL, 0644);
-module_param_cb(show_rebind_task_lit, &param_ops_rebind_task, NULL, 0644);
-module_param_cb(show_rebind_task_mid, &param_ops_rebind_task, NULL, 0644);
-module_param_cb(show_rebind_task_big, &param_ops_rebind_task, NULL, 0644);
-module_param_cb(reset_rebind_task, &param_ops_rebind_task, NULL, 0644);
+REBIND_TASK_PARAMS();
+
 
 enum CLUSTER_AFFINITY mi_uid_type(int uid)
 {

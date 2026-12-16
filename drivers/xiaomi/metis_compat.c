@@ -192,16 +192,7 @@ METIS_STR(show_bclus_affinity_uidlist);
 METIS_STR(reset_clus_affinity_uidlist);
 /* rebind_task：与 migt 是同一份实现（drivers/xiaomi/migt.c，param_ops_rebind_task），
  * 这里只是让 /sys/module/metis/parameters/ 下也有同名节点（sheng 的 PowerKeeper 写这里） */
-module_param_cb(add_rebind_task_lit, &param_ops_rebind_task, NULL, 0644);
-module_param_cb(add_rebind_task_mid, &param_ops_rebind_task, NULL, 0644);
-module_param_cb(add_rebind_task_big, &param_ops_rebind_task, NULL, 0644);
-module_param_cb(del_rebind_task_lit, &param_ops_rebind_task, NULL, 0644);
-module_param_cb(del_rebind_task_mid, &param_ops_rebind_task, NULL, 0644);
-module_param_cb(del_rebind_task_big, &param_ops_rebind_task, NULL, 0644);
-module_param_cb(show_rebind_task_lit, &param_ops_rebind_task, NULL, 0644);
-module_param_cb(show_rebind_task_mid, &param_ops_rebind_task, NULL, 0644);
-module_param_cb(show_rebind_task_big, &param_ops_rebind_task, NULL, 0644);
-module_param_cb(reset_rebind_task, &param_ops_rebind_task, NULL, 0644);
+REBIND_TASK_PARAMS();
 
 /* sheng 里 clear_persist_vip_task 是 0200（只写）；这里只存 */
 static int clear_persist_vip_task;

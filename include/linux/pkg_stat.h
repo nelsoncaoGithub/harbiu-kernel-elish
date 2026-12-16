@@ -156,6 +156,13 @@ enum CLUSTER_AFFINITY mi_rebind_task_type(int tid);
 void mi_rebind_task_exit(struct task_struct *p);
 struct kernel_param_ops;
 extern const struct kernel_param_ops param_ops_rebind_task;
+/*
+ * rebind_task 的 10 个参数（migt/ 与 metis/ 两个目录各实例化一次）。
+ * kp->arg = VALID | op<<4 | type（op: 0 add 1 del 2 reset 3 show；type: 1 lit 2 mid 3 big）。
+ */
+#define REBIND_ARG_VALID	0x100UL
+#define REBIND_ARG(op, type)	((void *)(REBIND_ARG_VALID | ((op) << 4) | (type)))
+#define REBIND_TASK_PARAMS() 	module_param_cb(add_rebind_task_lit, &param_ops_rebind_task, REBIND_ARG(0, 1), 0644); 	module_param_cb(add_rebind_task_mid, &param_ops_rebind_task, REBIND_ARG(0, 2), 0644); 	module_param_cb(add_rebind_task_big, &param_ops_rebind_task, REBIND_ARG(0, 3), 0644); 	module_param_cb(del_rebind_task_lit, &param_ops_rebind_task, REBIND_ARG(1, 1), 0644); 	module_param_cb(del_rebind_task_mid, &param_ops_rebind_task, REBIND_ARG(1, 2), 0644); 	module_param_cb(del_rebind_task_big, &param_ops_rebind_task, REBIND_ARG(1, 3), 0644); 	module_param_cb(show_rebind_task_lit, &param_ops_rebind_task, REBIND_ARG(3, 1), 0644); 	module_param_cb(show_rebind_task_mid, &param_ops_rebind_task, REBIND_ARG(3, 2), 0644); 	module_param_cb(show_rebind_task_big, &param_ops_rebind_task, REBIND_ARG(3, 3), 0644); 	module_param_cb(reset_rebind_task, &param_ops_rebind_task, REBIND_ARG(2, 0), 0644)
 extern int cluaff_control;
 void glk_maxfreq_break(bool val);
 void glk_minfreq_break(bool val);
