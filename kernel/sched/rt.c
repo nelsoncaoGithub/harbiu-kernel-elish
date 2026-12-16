@@ -8,6 +8,7 @@
 #include "pelt.h"
 
 #include <linux/interrupt.h>
+#include <linux/coldstart.h>
 
 #include <trace/events/sched.h>
 
@@ -1566,6 +1567,47 @@ task_may_not_preempt(struct task_struct *task, int cpu)
 		 task_thread_info(task)->preempt_count & SOFTIRQ_MASK));
 }
 
+/*
+ * Cold-start window (see coldstart.h).  The app main thread goes straight to
+ * the last (prime) CPU; other RT threads stay away from the CPU the main
+ * thread is on.  Both are placement preferences only: cpus_allowed, active
+ * and isolated masks still win.
+ */
+static int coldstart_ui_wake_cpu(struct task_struct *p)
+{
+	int tgid = cold_start_ui_tgid();
+	int cpu = nr_cpu_ids - 1;
+
+	if (likely(!tgid) || p->pid != tgid)
+		return -1;
+
+	if (cpumask_test_cpu(cpu, &p->cpus_allowed) && cpu_active(cpu) &&
+	    !cpu_isolated(cpu))
+		return cpu;
+
+	return -1;
+}
+
+static void coldstart_skip_ui_cpu(struct task_struct *p, struct cpumask *mask)
+{
+	struct task_struct *ui;
+	int tgid = cold_start_ui_tgid();
+	int cpu = -1;
+
+	if (likely(!tgid) || p->pid == tgid)
+		return;
+
+	rcu_read_lock();
+	ui = find_task_by_pid_ns(tgid, &init_pid_ns);
+	/* only a queued/running main thread occupies a CPU */
+	if (ui && READ_ONCE(ui->on_rq))
+		cpu = task_cpu(ui);
+	rcu_read_unlock();
+
+	if (cpu >= 0 && cpumask_test_cpu(cpu, mask) && cpumask_weight(mask) > 1)
+		cpumask_clear_cpu(cpu, mask);
+}
+
 static int
 select_task_rq_rt(struct task_struct *p, int cpu, int sd_flag, int flags,
 		  int sibling_count_hint)
@@ -1577,6 +1619,13 @@ select_task_rq_rt(struct task_struct *p, int cpu, int sd_flag, int flags,
 	/* For anything but wake ups, just return the task_cpu */
 	if (sd_flag != SD_BALANCE_WAKE && sd_flag != SD_BALANCE_FORK)
 		goto out;
+
+	if (sd_flag == SD_BALANCE_WAKE) {
+		int ui_cpu = coldstart_ui_wake_cpu(p);
+
+		if (ui_cpu >= 0)
+			return ui_cpu;
+	}
 
 	rq = cpu_rq(cpu);
 
@@ -1960,6 +2009,8 @@ static int find_lowest_rq(struct task_struct *task)
 
 	if (!cpupri_find(&task_rq(task)->rd->cpupri, task, lowest_mask))
 		return -1; /* No targets found */
+
+	coldstart_skip_ui_cpu(task, lowest_mask);
 
 	if (static_branch_unlikely(&sched_energy_present))
 		cpu = rt_energy_aware_wake_cpu(task);

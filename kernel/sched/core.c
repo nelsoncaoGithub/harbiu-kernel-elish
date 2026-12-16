@@ -6,6 +6,7 @@
  *  Copyright (C) 1991-2002  Linus Torvalds
  */
 #include "sched.h"
+#include <linux/coldstart.h>
 
 #include <linux/nospec.h>
 
@@ -9004,6 +9005,7 @@ void sched_exit(struct task_struct *p)
 	u64 wallclock;
 
 	sched_set_group_id(p, 0);
+	coldstart_task_exit(p);
 
 	rq = task_rq_lock(p, &rf);
 

@@ -44,6 +44,7 @@
 #include <linux/sched/task.h>
 #include <linux/cred.h>
 #include <linux/uidgid.h>
+#include <linux/coldstart.h>
 #include <linux/printk.h>
 #include <linux/pkg_stat.h>	/* migt_set/clear_xr_vip */
 #include <linux/string.h>	/* memset；kstrtoint、clamp 在 4.19 的 linux/kernel.h */
@@ -69,7 +70,7 @@ struct xr_qos_req {
 /* qos_mask 位域（报告 31 §3.1） */
 #define QOS_LVL(m)		((m) & 0xFu)		/* 0=复位，库只发 0、3..10 */
 #define QOS_SCHED(m)		(((m) >> 4) & 0x3u)	/* 0 NORMAL，1 RT，2 VIP */
-#define QOS_FLAGS(m)		((m) & 0xC0u)		/* 语义未知，原样存储 */
+#define QOS_FLAGS(m)		((m) & 0xC0u)		/* 冷启动标记（报告 61 §1），见 xr_coldstart_note */
 #define QOS_LVL_LIMIT		11			/* [官方] 内核只拒绝 level >= 11 */
 #define QOS_SCHED_RT		1
 #define QOS_SCHED_VIP		2
@@ -143,6 +144,8 @@ static atomic_t c_get = ATOMIC_INIT(0);		/* nr8 + nr9 */
 static atomic_t c_async = ATOMIC_INIT(0);	/* nr11 */
 static atomic_t c_other = ATOMIC_INIT(0);	/* 'x' 且 nr<12 但不是 7/8/9/11 的完整 cmd */
 static atomic_t c_erange = ATOMIC_INIT(0);	/* nr >= 12 */
+static atomic_t c_cold = ATOMIC_INIT(0);	/* 带 0xC0 的 nr7（冷启动标记）个数 */
+static atomic_t c_cold_open = ATOMIC_INIT(0);	/* 其中真正开了窗口的次数 */
 static atomic_t c_tracked = ATOMIC_INIT(0);	/* 当前表内条目数（仅在 xr_lock 下修改） */
 
 static int xr_cnt_get(char *buf, const struct kernel_param *kp)
@@ -175,6 +178,8 @@ module_param_cb(cnt_reject, &xr_cnt_ops, &c_reject, 0444);
 module_param_cb(cnt_srch, &xr_cnt_ops, &c_srch, 0444);
 module_param_cb(cnt_full, &xr_cnt_ops, &c_full, 0444);
 module_param_cb(cnt_full_uid, &xr_cnt_ops, &c_full_uid, 0444);
+module_param_cb(cnt_cold, &xr_cnt_ops, &c_cold, 0444);
+module_param_cb(cnt_cold_open, &xr_cnt_ops, &c_cold_open, 0444);
 module_param_cb(cnt_get, &xr_cnt_ops, &c_get, 0444);
 module_param_cb(cnt_async, &xr_cnt_ops, &c_async, 0444);
 module_param_cb(cnt_other_ioctl, &xr_cnt_ops, &c_other, 0444);
@@ -726,6 +731,37 @@ static int xr_resolve(pid_t tid, struct task_struct **out)
 }
 
 /* ------------------------------------------------------------------------ */
+/* 冷启动窗口登记（qos & 0xC0），实现在 kernel/sched/coldstart.c              */
+/* ------------------------------------------------------------------------ */
+
+/* 开窗口的那个 tid；之后同一 tid 的无标记 nr7 关窗口（官方 rtg_cold_start_pid） */
+static int xr_cold_tid;
+
+/*
+ * [官方] 对任意 level 先做这一步，再做参数校验（level>=11 也算）。
+ * [加固] 官方连 uid 都不校验；这里保留 xr_caller_may（非特权调用者只能标自己
+ * uid 的线程），其余顺序与官方一致。窗口内已有登记则不刷新（官方 already in
+ * coldstart, skip），此时也不记 tid，避免别的线程的复位提前关掉别人的窗口。
+ */
+static void xr_coldstart_note(pid_t tid)
+{
+	struct task_struct *p;
+
+	atomic_inc(&c_cold);
+	if (tid < 1)
+		return;
+	p = xr_find_get_task(tid);
+	if (!p)
+		return;
+	if (!(p->flags & PF_KTHREAD) && xr_caller_may(p) &&
+	    !set_cold_start_app_tgid(tid)) {
+		WRITE_ONCE(xr_cold_tid, tid);
+		atomic_inc(&c_cold_open);
+	}
+	put_task_struct(p);
+}
+
+/* ------------------------------------------------------------------------ */
 /* nr7 SET_TID_QOS_EXT                                                       */
 /* ------------------------------------------------------------------------ */
 
@@ -768,6 +804,13 @@ static long xr_set_tid_qos(void __user *uarg)
 		atomic_inc(&c_reject);
 		ret = -EFAULT;
 		goto out_log;
+	}
+
+	if (QOS_FLAGS(req.qos)) {
+		xr_coldstart_note(req.tid);
+	} else if (req.tid > 0 && req.tid == READ_ONCE(xr_cold_tid)) {
+		WRITE_ONCE(xr_cold_tid, 0);
+		set_cold_start_app_tgid(0);
 	}
 
 	lvl = QOS_LVL(req.qos);
