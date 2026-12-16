@@ -1115,6 +1115,97 @@ uclamp_update_active(struct task_struct *p)
 	task_rq_unlock(rq, p, &rf);
 }
 
+/*
+ * xr_fbt nr12 support: raise / restore a task's uclamp.min in-kernel.
+ *
+ * Both run under task_rq_lock(), so the read-compare-write is atomic with
+ * respect to sched_setattr() from the power HAL (libperfmgr / ADPF), which
+ * also writes p->uclamp_req[UCLAMP_MIN] under the same lock.
+ *
+ * Ownership rules (see drivers/xiaomi/xr_fbt.c, "nr12"):
+ *  - raise: only if the requested value is higher than the current request
+ *    (max semantics). If somebody else already asks for at least as much we
+ *    do nothing and the caller records no ownership.
+ *  - restore: only if the request is still exactly what raise applied. If
+ *    anybody has written uclamp.min since, their value wins and is untouched.
+ */
+static void uclamp_min_requeue(struct rq *rq, struct task_struct *p)
+{
+	if (p->uclamp[UCLAMP_MIN].active) {
+		uclamp_rq_dec_id(rq, p, UCLAMP_MIN);
+		uclamp_rq_inc_id(rq, p, UCLAMP_MIN);
+	}
+}
+
+bool sched_uclamp_min_raise(struct task_struct *p, unsigned int util,
+			    unsigned int *applied, unsigned int *old_val,
+			    bool *old_user_defined)
+{
+	struct uclamp_se *uc_se;
+	struct rq_flags rf;
+	struct rq *rq;
+	bool done = false;
+
+	if (util > SCHED_CAPACITY_SCALE)
+		util = SCHED_CAPACITY_SCALE;
+
+	/* Enabling the static branch can block: do it before taking locks. */
+	static_branch_enable(&sched_uclamp_used);
+
+	rq = task_rq_lock(p, &rf);
+	uc_se = &p->uclamp_req[UCLAMP_MIN];
+	/* keep min <= max, never touch uclamp.max */
+	if (util > p->uclamp_req[UCLAMP_MAX].value)
+		util = p->uclamp_req[UCLAMP_MAX].value;
+	if (util > uc_se->value) {
+		*old_val = uc_se->value;
+		*old_user_defined = uc_se->user_defined;
+		uclamp_se_set(uc_se, util, true);
+		*applied = util;
+		uclamp_min_requeue(rq, p);
+		done = true;
+	}
+	task_rq_unlock(rq, p, &rf);
+
+	return done;
+}
+EXPORT_SYMBOL_GPL(sched_uclamp_min_raise);
+
+/* Returns true if the request was ours and has been restored. */
+bool sched_uclamp_min_restore(struct task_struct *p, unsigned int applied,
+			      unsigned int old_val, bool old_user_defined)
+{
+	struct uclamp_se *uc_se;
+	struct rq_flags rf;
+	struct rq *rq;
+	bool done = false;
+
+	rq = task_rq_lock(p, &rf);
+	uc_se = &p->uclamp_req[UCLAMP_MIN];
+	if (uc_se->user_defined && uc_se->value == applied) {
+		unsigned int v = old_val;
+
+		/*
+		 * The old request was a class default, not a user value: derive
+		 * the default for the task's *current* class (it may have been
+		 * promoted to RT while we held the boost), like
+		 * __setscheduler_uclamp() does.
+		 */
+		if (!old_user_defined) {
+			v = uclamp_none(UCLAMP_MIN);
+			if (sched_feat(SUGOV_RT_MAX_FREQ) && rt_task(p))
+				v = uclamp_none(UCLAMP_MAX);
+		}
+		uclamp_se_set(uc_se, v, old_user_defined);
+		uclamp_min_requeue(rq, p);
+		done = true;
+	}
+	task_rq_unlock(rq, p, &rf);
+
+	return done;
+}
+EXPORT_SYMBOL_GPL(sched_uclamp_min_restore);
+
 #ifdef CONFIG_UCLAMP_TASK_GROUP
 static inline void
 uclamp_update_active_tasks(struct cgroup_subsys_state *css)
@@ -1364,6 +1455,17 @@ static void __init init_uclamp(void)
 }
 
 #else /* CONFIG_UCLAMP_TASK */
+bool sched_uclamp_min_raise(struct task_struct *p, unsigned int util,
+			    unsigned int *applied, unsigned int *old_val,
+			    bool *old_user_defined)
+{
+	return false;
+}
+bool sched_uclamp_min_restore(struct task_struct *p, unsigned int applied,
+			      unsigned int old_val, bool old_user_defined)
+{
+	return false;
+}
 static inline void uclamp_rq_inc(struct rq *rq, struct task_struct *p) { }
 static inline void uclamp_rq_dec(struct rq *rq, struct task_struct *p) { }
 static inline int uclamp_validate(struct task_struct *p,

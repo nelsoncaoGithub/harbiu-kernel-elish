@@ -1900,6 +1900,11 @@ extern int sched_set_fifo_low(struct task_struct *p);
 extern int sched_set_normal(struct task_struct *p, int nice);
 extern int sched_setattr(struct task_struct *, const struct sched_attr *);
 extern int sched_setattr_nocheck(struct task_struct *, const struct sched_attr *);
+extern bool sched_uclamp_min_raise(struct task_struct *p, unsigned int util,
+				   unsigned int *applied, unsigned int *old_val,
+				   bool *old_user_defined);
+extern bool sched_uclamp_min_restore(struct task_struct *p, unsigned int applied,
+				     unsigned int old_val, bool old_user_defined);
 extern struct task_struct *idle_task(int cpu);
 
 /**

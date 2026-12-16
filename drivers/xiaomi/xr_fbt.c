@@ -3,7 +3,7 @@
  * xr_fbt v2 - /dev/xr_fbt QoS 接口（官方 xr_qi qi_set_qos 一族）的 4.19 适配实现
  *
  * 目标内核：Linux 4.19.325 Harbiu（elish），arm64，SMP，PREEMPT，WALT，
- *           无 UCLAMP_TASK，无 vendor hooks。built-in 驱动（不是模块）。
+ *           UCLAMP_TASK=y（sheng-k 系列已移植），无 vendor hooks。built-in 驱动（不是模块）。
  *
  * 规格来源（冲突时以报告为准）：
  *   分析报告/31-libxqos协议规格.md   §3 ioctl 表、§3.2 返回值、§5 效果、§6 驱动规格、§6.4 安全检查
@@ -17,8 +17,10 @@
  *   [加固]   官方没有、为防止非特权应用滥用而增加的限制（报告 32）
  *
  * 与 v1（D:\xr_fbt\xr_fbt.c）的关系：v1 的 nr=12 SET_MIN 语义已整体删除。
- * 官方分发器对 nr>=12 一律返回 -ERANGE，本驱动保持一致（报告 30 §1.2）。
- * 这会有意关闭 v1 打通的桌面引擎 UclampCpuBoost 通路（与官方设备一致）。
+ * 官方分发器对 nr>=12 一律返回 -ERANGE（报告 30 §1.2）。K9 起 [增强]：新增
+ * 模块参数 nr12_enable（默认 1），在 0x4018780C 上重新实现桌面引擎的
+ * UclampCpuBoost 私有通道（报告 73 §5），语义与 v1 不同：抬升 uclamp.min，
+ * 带归属、到期和 ADPF 共存规则，详见 "nr12" 一节。nr12_enable=0 即官方行为。
  */
 
 #define pr_fmt(fmt) "xr_fbt: " fmt
@@ -1060,6 +1062,323 @@ out_put:
 }
 
 /* ------------------------------------------------------------------------ */
+/* nr12：桌面 UclampCpuBoost 私有通道（自定义增强，非官方）                  */
+/* ------------------------------------------------------------------------ */
+
+/*
+ * [增强，偏离官方] 官方 sheng/piano 的 perf_actuator 对 nr>=12 一律 -ERANGE，
+ * 桌面（libhyper_os_flutter.so，uclamp_prctl.cc）的 UclampCpuBoost 因此关闭。
+ * 这里按引擎实际使用的协议实现它（报告 18 §1、报告 73 §2/§5）：
+ *   cmd = 0x4018780C = _IOW('x', 12, 24B)；结构体见 struct xr_nr12_req。
+ *   op=0 GET_SUPPORT：put_user(1, out)，返回 0；引擎只认 "ret>=0 && *out!=0"。
+ *   op=1 SET_MIN：tid 为调用线程自己的 gettid（引擎的 1.ui/1.raster），
+ *                 val=7 开始、val=0 结束，out 恒为 NULL，驱动不得触碰；
+ *                 pad 是用户态栈垃圾，必须忽略。
+ * 引擎在帧跨度 >5 ms 时才发 SET_MIN(7)，帧结束发 SET_MIN(0)。引擎里没有
+ * "最长持续时间"，所以驱动自己加到期回收（nr12_hold_ms），避免引擎卡住时
+ * 一直抬着。
+ *
+ * 语义：val=7 -> 目标线程 uclamp.min 抬到 nr12_min_util（硬上限 512，默认 256）；
+ *       val=0 -> 复位。uclamp.max 不动。
+ *
+ * 安全：
+ *  - 目标线程必须与调用者同 tgid（给自己进程的线程设），否则 -EPERM。
+ *  - 抬升值有硬上限 XR_NR12_UTIL_CAP，且不超过目标当前 uclamp.max。
+ *  - 清除时机：SET_MIN(0)；到期（nr12_hold_ms）；fd 关闭（release）；
+ *    线程已退出（只丢条目，uclamp 随线程消失）；nr12_enable 写 0；驱动退出。
+ *    进程退出时其线程全部退出、fd 被关闭，两条路径都会触发。
+ *
+ * 与 ADPF/libperfmgr（power HAL 经 sched_setattr 写 uclamp.min）共存，规则：
+ *  1. "取 max"：SET_MIN(7) 时若目标当前 uclamp.min 已 >= 我们要的值，什么都
+ *     不做、不记录所有权（返回成功）。HAL 先设得更高，我们不会压低它。
+ *  2. "只还原自己那一份"：只有真正抬过才建条目，记录 {抬到的值, 之前的值}。
+ *     清除时在 task_rq_lock 内比较：当前值仍等于我们抬到的值才还原为之前的值；
+ *     若期间 HAL 改写过（无论更高或更低），视为 HAL 接管，不动它。
+ *  3. 上面的 比较-写入 与 HAL 的 sched_setattr 在同一把 rq 锁下，不会交错。
+ *  残余限制：HAL 恰好把值写成与我们相同的数时，清除会把它还原；HAL 在我们
+ *  持有期间写入更低的值会让我们的抬升被覆盖（引擎的下一帧会重新发 SET_MIN）。
+ *
+ * 开关 nr12_enable 默认 1；0 时 nr12 回到官方行为（-ERANGE，计入 cnt_erange），
+ * 并立即清除已有的抬升，方便 A/B 对照。
+ */
+struct xr_nr12_req {
+	__u32 op;	/* 0 = GET_SUPPORT, 1 = SET_MIN */
+	__u32 tid;
+	__u32 val;	/* SET_MIN: 7 = begin, 0 = end */
+	__u32 pad;	/* 用户态未初始化，忽略 */
+	__u64 out;	/* GET_SUPPORT: user ptr to u32; SET_MIN: NULL */
+};
+
+#define XR_NR12_IOCTL		_IOW(XR_FBT_MAGIC, 12, struct xr_nr12_req)	/* 0x4018780C */
+#define XR_NR12_OP_GET_SUPPORT	0
+#define XR_NR12_OP_SET_MIN	1
+#define XR_NR12_VAL_BEGIN	7
+#define XR_NR12_VAL_END		0
+#define XR_NR12_UTIL_CAP	512	/* 硬上限，不随参数放宽 */
+#define XR_NR12_TBL_SIZE	32	/* 全局条目上限（引擎同时只有 ui/raster 两个） */
+#define XR_NR12_PER_FILE	8	/* 单个 fd 的条目上限 */
+#define XR_NR12_GC_PERIOD	(HZ / 4)
+
+static int nr12_enable = 1;
+static int nr12_min_util = 256;	/* val=7 时抬到的 uclamp.min，读取时夹到 [0, 512] */
+static int nr12_hold_ms = 1000;	/* 单次抬升的最长持续时间，0 = 不限 */
+
+static atomic_t c_nr12_get = ATOMIC_INIT(0);	/* GET_SUPPORT 成功次数 */
+static atomic_t c_nr12_set = ATOMIC_INIT(0);	/* SET_MIN 成功次数（begin + end） */
+static atomic_t c_nr12_reject = ATOMIC_INIT(0);	/* 参数/权限/配额拒绝 */
+static atomic_t c_nr12_raise = ATOMIC_INIT(0);	/* 实际抬升了 uclamp.min 的次数 */
+static atomic_t c_nr12_yield = ATOMIC_INIT(0);	/* 目标已 >= 目标值，未动 */
+static atomic_t c_nr12_clr = ATOMIC_INIT(0);	/* 实际还原次数 */
+static atomic_t c_nr12_foreign = ATOMIC_INIT(0);	/* 清除时发现别人改过，未还原 */
+static atomic_t c_nr12_expire = ATOMIC_INIT(0);	/* 到期回收次数 */
+
+module_param_cb(cnt_nr12_get, &xr_cnt_ops, &c_nr12_get, 0444);
+module_param_cb(cnt_nr12_set, &xr_cnt_ops, &c_nr12_set, 0444);
+module_param_cb(cnt_nr12_reject, &xr_cnt_ops, &c_nr12_reject, 0444);
+module_param_cb(cnt_nr12_raise, &xr_cnt_ops, &c_nr12_raise, 0444);
+module_param_cb(cnt_nr12_yield, &xr_cnt_ops, &c_nr12_yield, 0444);
+module_param_cb(cnt_nr12_clr, &xr_cnt_ops, &c_nr12_clr, 0444);
+module_param_cb(cnt_nr12_foreign, &xr_cnt_ops, &c_nr12_foreign, 0444);
+module_param_cb(cnt_nr12_expire, &xr_cnt_ops, &c_nr12_expire, 0444);
+
+struct xr_nr12_ent {
+	struct task_struct *task;	/* 持引用；NULL = 空槽 */
+	const struct file *owner;	/* 最近一次 SET_MIN 的 fd，只做指针比较 */
+	unsigned long deadline;		/* jiffies，0 = 不限 */
+	unsigned int applied;		/* 我们抬到的 uclamp.min */
+	unsigned int old_val;		/* 抬之前的 uclamp.min 请求 */
+	bool old_ud;			/* 抬之前是否 user_defined */
+};
+
+static struct xr_nr12_ent xr_nr12_tbl[XR_NR12_TBL_SIZE];
+static DEFINE_MUTEX(xr_nr12_lock);	/* 先取本锁，再取 rq 锁；反向不允许 */
+static void xr_nr12_gc_fn(struct work_struct *work);
+static DECLARE_DELAYED_WORK(xr_nr12_gc_work, xr_nr12_gc_fn);
+
+/* 调用方持有 xr_nr12_lock。restore=false 用于线程已死：只丢条目 */
+static void xr_nr12_drop(struct xr_nr12_ent *e, bool restore)
+{
+	struct task_struct *p = e->task;
+
+	if (restore && !xr_task_gone(p)) {
+		if (sched_uclamp_min_restore(p, e->applied, e->old_val, e->old_ud))
+			atomic_inc(&c_nr12_clr);
+		else
+			atomic_inc(&c_nr12_foreign);
+	}
+	memset(e, 0, sizeof(*e));
+	put_task_struct(p);
+}
+
+static void xr_nr12_release(bool all, const struct file *owner)
+{
+	int i;
+
+	mutex_lock(&xr_nr12_lock);
+	for (i = 0; i < XR_NR12_TBL_SIZE; i++) {
+		struct xr_nr12_ent *e = &xr_nr12_tbl[i];
+
+		if (e->task && (all || e->owner == owner))
+			xr_nr12_drop(e, true);
+	}
+	mutex_unlock(&xr_nr12_lock);
+}
+
+static void xr_nr12_gc_fn(struct work_struct *work)
+{
+	unsigned long now = jiffies;
+	bool more = false;
+	int i;
+
+	mutex_lock(&xr_nr12_lock);
+	for (i = 0; i < XR_NR12_TBL_SIZE; i++) {
+		struct xr_nr12_ent *e = &xr_nr12_tbl[i];
+
+		if (!e->task)
+			continue;
+		if (xr_task_gone(e->task)) {
+			xr_nr12_drop(e, false);
+		} else if (e->deadline && time_after(now, e->deadline)) {
+			atomic_inc(&c_nr12_expire);
+			xr_nr12_drop(e, true);
+		} else {
+			more = true;
+		}
+	}
+	mutex_unlock(&xr_nr12_lock);
+
+	if (more)
+		schedule_delayed_work(&xr_nr12_gc_work, XR_NR12_GC_PERIOD);
+}
+
+static struct xr_nr12_ent *xr_nr12_find(struct task_struct *p, int *nfile,
+					const struct file *owner, int *nfree)
+{
+	struct xr_nr12_ent *hit = NULL;
+	int i;
+
+	*nfile = 0;
+	*nfree = -1;
+	for (i = 0; i < XR_NR12_TBL_SIZE; i++) {
+		struct xr_nr12_ent *e = &xr_nr12_tbl[i];
+
+		if (!e->task) {
+			if (*nfree < 0)
+				*nfree = i;
+			continue;
+		}
+		if (e->task == p)
+			hit = e;
+		if (e->owner == owner)
+			(*nfile)++;
+	}
+	return hit;
+}
+
+static long xr_nr12_set_min(const struct file *f, const struct xr_nr12_req *r)
+{
+	struct task_struct *p;
+	struct xr_nr12_ent *e;
+	unsigned int util, applied, old_val;
+	bool old_ud;
+	long ret = 0;
+	int nfile, nfree;
+
+	if (r->val != XR_NR12_VAL_BEGIN && r->val != XR_NR12_VAL_END) {
+		atomic_inc(&c_nr12_reject);
+		return -EINVAL;
+	}
+	if ((int)r->tid <= 0) {
+		atomic_inc(&c_nr12_reject);
+		return -EINVAL;
+	}
+
+	rcu_read_lock();
+	p = find_task_by_vpid(r->tid);
+	if (p)
+		get_task_struct(p);
+	rcu_read_unlock();
+	if (!p) {
+		atomic_inc(&c_nr12_reject);
+		return -ESRCH;
+	}
+	/* 只允许给自己进程的线程设置 */
+	if (!same_thread_group(p, current)) {
+		put_task_struct(p);
+		atomic_inc(&c_nr12_reject);
+		return -EPERM;
+	}
+
+	mutex_lock(&xr_nr12_lock);
+	e = xr_nr12_find(p, &nfile, f, &nfree);
+
+	if (r->val == XR_NR12_VAL_END) {
+		if (e)
+			xr_nr12_drop(e, true);
+		goto out;
+	}
+
+	if (e) {
+		/* 重复 begin：只续期，不重复抬 */
+		e->owner = f;
+		if (READ_ONCE(nr12_hold_ms) > 0)
+			e->deadline = jiffies + msecs_to_jiffies(READ_ONCE(nr12_hold_ms)) + 1;
+		goto out;
+	}
+	if (xr_task_gone(p))
+		goto out;
+
+	util = clamp(READ_ONCE(nr12_min_util), 0, XR_NR12_UTIL_CAP);
+	if (!util) {
+		atomic_inc(&c_nr12_yield);
+		goto out;
+	}
+	if (nfree < 0 || nfile >= XR_NR12_PER_FILE) {
+		atomic_inc(&c_nr12_reject);
+		ret = -EBUSY;
+		goto out;
+	}
+	if (!sched_uclamp_min_raise(p, util, &applied, &old_val, &old_ud)) {
+		atomic_inc(&c_nr12_yield);	/* 已有 >= util 的请求：取 max，不记所有权 */
+		goto out;
+	}
+	e = &xr_nr12_tbl[nfree];
+	e->task = p;
+	p = NULL;			/* 引用转给条目 */
+	e->owner = f;
+	e->applied = applied;
+	e->old_val = old_val;
+	e->old_ud = old_ud;
+	e->deadline = READ_ONCE(nr12_hold_ms) > 0 ?
+		jiffies + msecs_to_jiffies(READ_ONCE(nr12_hold_ms)) + 1 : 0;
+	atomic_inc(&c_nr12_raise);
+	schedule_delayed_work(&xr_nr12_gc_work, XR_NR12_GC_PERIOD);
+out:
+	mutex_unlock(&xr_nr12_lock);
+	if (p)
+		put_task_struct(p);
+	if (!ret)
+		atomic_inc(&c_nr12_set);
+	return ret;
+}
+
+static long xr_nr12(const struct file *f, void __user *uarg)
+{
+	struct xr_nr12_req r;
+	__u32 one = 1;
+
+	if (copy_from_user(&r, uarg, sizeof(r))) {
+		atomic_inc(&c_nr12_reject);
+		return -EFAULT;
+	}
+	switch (r.op) {
+	case XR_NR12_OP_GET_SUPPORT:
+		if (!r.out) {
+			atomic_inc(&c_nr12_reject);
+			return -EINVAL;
+		}
+		if (!IS_ENABLED(CONFIG_UCLAMP_TASK))
+			one = 0;
+		if (put_user(one, (__u32 __user *)(uintptr_t)r.out)) {
+			atomic_inc(&c_nr12_reject);
+			return -EFAULT;
+		}
+		atomic_inc(&c_nr12_get);
+		return 0;
+	case XR_NR12_OP_SET_MIN:
+		return xr_nr12_set_min(f, &r);
+	default:
+		atomic_inc(&c_nr12_reject);
+		return -EINVAL;
+	}
+}
+
+static int xr_nr12_enable_set(const char *val, const struct kernel_param *kp)
+{
+	int v, ret = kstrtoint(val, 0, &v);
+
+	if (ret)
+		return ret;
+	v = v ? 1 : 0;
+	WRITE_ONCE(nr12_enable, v);
+	/* 关闭时立即还原已有抬升（先写值再取锁，之后的 ioctl 读到 0） */
+	if (!v && READ_ONCE(xr_inited))
+		xr_nr12_release(true, NULL);
+	return 0;
+}
+
+static const struct kernel_param_ops xr_nr12_enable_ops = {
+	.set = xr_nr12_enable_set,
+	.get = param_get_int,
+};
+module_param_cb(nr12_enable, &xr_nr12_enable_ops, &nr12_enable, 0644);
+MODULE_PARM_DESC(nr12_enable, "1: private nr12 (desktop UclampCpuBoost) enabled; 0: -ERANGE like official (default 1)");
+module_param(nr12_min_util, int, 0644);
+MODULE_PARM_DESC(nr12_min_util, "uclamp.min applied on SET_MIN(7), clamped to 0..512 (default 256)");
+module_param(nr12_hold_ms, int, 0644);
+MODULE_PARM_DESC(nr12_hold_ms, "max hold time of one boost in ms, 0 = unlimited (default 1000)");
+
+/* ------------------------------------------------------------------------ */
 /* 分发                                                                      */
 /* ------------------------------------------------------------------------ */
 
@@ -1067,19 +1386,23 @@ out_put:
  * [官方] perf_actuator xr_fbt_ioctl（报告 30 §1.2），检查顺序与返回值一致：
  *   1. arg==0            -> -EINVAL
  *   2. type != 'x'       -> -EINVAL
- *   3. nr >= 12          -> -ERANGE（v1 的 nr12 SET_MIN 由此关闭，与官方一致）
+ *   3. nr >= 12          -> -ERANGE（官方行为）。例外：[增强] nr12_enable=1 时
+ *                           完整 cmd 0x4018780C 交给 xr_nr12()，见上文 nr12 一节
  *   4. cmd 不是已实现 nr 的完整 cmd（整字比较，含方向与大小）-> -ENOENT
  *   5. handler 返回值原样返回
  * 与官方的差异：官方 nr10（0x400C780A，xr_qi qos_event_handler）有处理者，
  * 本驱动未实现，返回 -ENOENT；libxqos 不发 nr10，不受影响。
  */
-static long xr_fbt_do_ioctl(unsigned int cmd, void __user *uarg)
+static long xr_fbt_do_ioctl(const struct file *f, unsigned int cmd, void __user *uarg)
 {
 	if (!uarg || _IOC_TYPE(cmd) != XR_FBT_MAGIC) {
 		atomic_inc(&c_reject);
 		return -EINVAL;
 	}
 	if (_IOC_NR(cmd) >= XR_FBT_NR_LIMIT) {
+		/* [增强] 只放行桌面的私有 nr12（完整 cmd），其余 nr>=12 仍 -ERANGE */
+		if (cmd == XR_NR12_IOCTL && READ_ONCE(nr12_enable))
+			return xr_nr12(f, uarg);
 		atomic_inc(&c_erange);
 		return -ERANGE;
 	}
@@ -1101,14 +1424,14 @@ static long xr_fbt_do_ioctl(unsigned int cmd, void __user *uarg)
 
 static long xr_fbt_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 {
-	return xr_fbt_do_ioctl(cmd, (void __user *)arg);
+	return xr_fbt_do_ioctl(f, cmd, (void __user *)arg);
 }
 
 #ifdef CONFIG_COMPAT
 /* 结构体只有两个 32 位字段，两种 ABI 布局相同，cmd 值也相同 */
 static long xr_fbt_compat_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 {
-	return xr_fbt_do_ioctl(cmd, compat_ptr(arg));
+	return xr_fbt_do_ioctl(f, cmd, compat_ptr(arg));
 }
 #endif
 
@@ -1118,9 +1441,17 @@ static int xr_fbt_open(struct inode *inode, struct file *f)
 	return 0;
 }
 
+/* [增强] fd 关闭（含进程退出）时还原该 fd 名下的 nr12 抬升 */
+static int xr_fbt_release(struct inode *inode, struct file *f)
+{
+	xr_nr12_release(false, f);
+	return 0;
+}
+
 static const struct file_operations xr_fbt_fops = {
 	.owner		= THIS_MODULE,
 	.open		= xr_fbt_open,
+	.release	= xr_fbt_release,
 	.unlocked_ioctl	= xr_fbt_ioctl,
 #ifdef CONFIG_COMPAT
 	.compat_ioctl	= xr_fbt_compat_ioctl,
@@ -1151,6 +1482,8 @@ static int __init xr_fbt_init(void)
 	BUILD_BUG_ON(XR_GET_PID_QOS_EXT != 0xC0087808);
 	BUILD_BUG_ON(XR_GET_TID_QOS_EXT != 0xC0087809);
 	BUILD_BUG_ON(XR_SET_ASYNC_BINDER != 0x4008780B);
+	BUILD_BUG_ON(sizeof(struct xr_nr12_req) != 24);
+	BUILD_BUG_ON(XR_NR12_IOCTL != 0x4018780C);
 
 	/*
 	 * 跟踪表是静态数组、回收用 system_wq 上的静态 delayed_work，均无运行时
@@ -1163,8 +1496,9 @@ static int __init xr_fbt_init(void)
 	}
 	WRITE_ONCE(xr_inited, true);
 
-	pr_info("loaded: /dev/xr_fbt QoS nr7/8/9/11 (nr>=12 -ERANGE), qos_rt=%d qos_vip=%d rt_per_uid_max=%d table=%d\n",
-		READ_ONCE(qos_rt), READ_ONCE(qos_vip), READ_ONCE(rt_per_uid_max), XR_TBL_SIZE);
+	pr_info("loaded: /dev/xr_fbt QoS nr7/8/9/11 + nr12(enable=%d), qos_rt=%d qos_vip=%d rt_per_uid_max=%d table=%d\n",
+		READ_ONCE(nr12_enable), READ_ONCE(qos_rt), READ_ONCE(qos_vip),
+		READ_ONCE(rt_per_uid_max), XR_TBL_SIZE);
 	return 0;
 }
 
@@ -1178,6 +1512,8 @@ static void __exit xr_fbt_exit(void)
 	WRITE_ONCE(xr_inited, false);
 	misc_deregister(&xr_fbt_misc);
 	cancel_delayed_work_sync(&xr_gc_work);
+	cancel_delayed_work_sync(&xr_nr12_gc_work);
+	xr_nr12_release(true, NULL);
 	xr_release_all(true, true, true);
 	pr_info("unloaded\n");
 }
