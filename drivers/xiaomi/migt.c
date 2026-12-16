@@ -53,10 +53,16 @@ static struct ceiling_user_s {
 	int count;
 } ceiling_users;
 
+/*
+ * ioctl nr aligned with sheng (5.15) migt.ko / libboost.so:
+ * xgfNotifyQueueBeg=1, xgfNotifyDequeueBeg=3, SET_CEILING=4.
+ * nr 2 was DEQUEUE_BUFFER in the old 4.19 numbering; keep it as an alias.
+ */
 enum migt_cmd {
 	QUEUE_BUFFER = 1,
-	DEQUEUE_BUFFER,
-	SET_CEILING,
+	DEQUEUE_BUFFER_COMPAT = 2,
+	DEQUEUE_BUFFER = 3,
+	SET_CEILING = 4,
 };
 
 static enum BOOST_POLICY {
@@ -1056,6 +1062,7 @@ static long migt_ioctl(struct file *fp, unsigned int cmd, unsigned long arg)
 		trigger_migt();
 		break;
 
+	case DEQUEUE_BUFFER_COMPAT:
 	case DEQUEUE_BUFFER:
 		update_render_info(current, RENDER_DEQUEUE_THREAD);
 		break;
