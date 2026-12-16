@@ -7983,8 +7983,13 @@ static void cpu_cgroup_attach(struct cgroup_taskset *tset)
 	struct task_struct *task;
 	struct cgroup_subsys_state *css;
 
-	cgroup_taskset_for_each(task, css, tset)
+	cgroup_taskset_for_each(task, css, tset) {
 		sched_move_task(task);
+#ifdef CPUCTL_WALT_COLOC
+		/* enter/leave the WALT default colocation group per dst cgroup */
+		sync_cgroup_colocation(task, css_tg(css)->colocate);
+#endif
+	}
 }
 
 #ifdef CONFIG_UCLAMP_TASK_GROUP
@@ -8184,6 +8189,131 @@ static u64 cpu_uclamp_ls_read_u64(struct cgroup_subsys_state *css,
 	return (u64) tg->latency_sensitive;
 }
 #endif /* CONFIG_UCLAMP_TASK_GROUP */
+
+#ifdef CPUCTL_WALT_COLOC
+/*
+ * cpu.uclamp.colocate / cpu.uclamp.sched_boost_no_override
+ *
+ * Same semantics as schedtune.colocate / schedtune.sched_boost_no_override
+ * (tune.c, sheng walt_cgroup): tasks of a colocate=1 group are put in the WALT
+ * default colocation group (DEFAULT_CGROUP_COLOC_ID); while conservative
+ * sched_boost is on, only groups with sched_boost_no_override=1 stay boosted.
+ */
+static DEFINE_MUTEX(cpuctl_coloc_mutex);
+
+bool task_cgroup_colocated(struct task_struct *p)
+{
+	struct task_group *tg;
+	bool colocated = false;
+
+	rcu_read_lock();
+	tg = READ_ONCE(p->sched_task_group);
+	if (tg)
+		colocated = READ_ONCE(tg->colocate);
+	rcu_read_unlock();
+
+	return colocated;
+}
+
+bool task_sched_boost(struct task_struct *p)
+{
+	struct task_group *tg;
+	bool enabled = true;
+
+	rcu_read_lock();
+	tg = READ_ONCE(p->sched_task_group);
+	if (tg)
+		enabled = !READ_ONCE(tg->sched_boost_disabled);
+	rcu_read_unlock();
+
+	return enabled;
+}
+
+void update_cgroup_boost_settings(void)
+{
+	struct task_group *tg;
+
+	rcu_read_lock();
+	list_for_each_entry_rcu(tg, &task_groups, list) {
+		/* tasks outside any cpuctl group always keep the boost */
+		if (tg == &root_task_group || tg->sched_boost_no_override)
+			continue;
+		WRITE_ONCE(tg->sched_boost_disabled, true);
+	}
+	rcu_read_unlock();
+}
+
+void restore_cgroup_boost_settings(void)
+{
+	struct task_group *tg;
+
+	rcu_read_lock();
+	list_for_each_entry_rcu(tg, &task_groups, list)
+		WRITE_ONCE(tg->sched_boost_disabled, false);
+	rcu_read_unlock();
+}
+
+static u64 cpu_colocate_read_u64(struct cgroup_subsys_state *css,
+				 struct cftype *cft)
+{
+	return css_tg(css)->colocate;
+}
+
+static int cpu_colocate_write_u64(struct cgroup_subsys_state *css,
+				  struct cftype *cft, u64 val)
+{
+	struct task_group *tg = css_tg(css);
+	struct css_task_iter it;
+	struct task_struct *p;
+	bool colocate;
+
+	if (val > 1)
+		return -EINVAL;
+	colocate = !!val;
+
+	mutex_lock(&cpuctl_coloc_mutex);
+	if (tg->colocate_update_disabled) {
+		/* write-once like schedtune.colocate; same value is a no-op */
+		mutex_unlock(&cpuctl_coloc_mutex);
+		return tg->colocate == colocate ? 0 : -EPERM;
+	}
+	tg->colocate = colocate;
+	tg->colocate_update_disabled = true;
+
+	/*
+	 * Move the tasks already in the group (the flag is already visible to
+	 * attach/fork, which handle the tasks that come later).  Does not
+	 * sleep except for the iterator itself; sync_cgroup_colocation() only
+	 * takes spinlocks and is idempotent.
+	 */
+	css_task_iter_start(css, 0, &it);
+	while ((p = css_task_iter_next(&it))) {
+		if (READ_ONCE(tg->colocate) != colocate)
+			break;
+		sync_cgroup_colocation(p, colocate);
+	}
+	css_task_iter_end(&it);
+	mutex_unlock(&cpuctl_coloc_mutex);
+
+	return 0;
+}
+
+static u64 cpu_sched_boost_no_override_read_u64(struct cgroup_subsys_state *css,
+						struct cftype *cft)
+{
+	return css_tg(css)->sched_boost_no_override;
+}
+
+static int cpu_sched_boost_no_override_write_u64(struct cgroup_subsys_state *css,
+						 struct cftype *cft, u64 val)
+{
+	if (val > 1)
+		return -EINVAL;
+	css_tg(css)->sched_boost_no_override = !!val;
+
+	return 0;
+}
+#endif /* CPUCTL_WALT_COLOC */
 
 #ifdef CONFIG_FAIR_GROUP_SCHED
 static int cpu_shares_write_u64(struct cgroup_subsys_state *css,
@@ -8550,6 +8680,20 @@ static struct cftype cpu_legacy_files[] = {
 		.write_u64 = cpu_uclamp_ls_write_u64,
 	},
 #endif
+#ifdef CPUCTL_WALT_COLOC
+	{
+		.name = "uclamp.colocate",
+		.flags = CFTYPE_NOT_ON_ROOT,
+		.read_u64 = cpu_colocate_read_u64,
+		.write_u64 = cpu_colocate_write_u64,
+	},
+	{
+		.name = "uclamp.sched_boost_no_override",
+		.flags = CFTYPE_NOT_ON_ROOT,
+		.read_u64 = cpu_sched_boost_no_override_read_u64,
+		.write_u64 = cpu_sched_boost_no_override_write_u64,
+	},
+#endif
 	{ }	/* Terminate */
 };
 
@@ -8735,6 +8879,20 @@ static struct cftype cpu_files[] = {
 		.flags = CFTYPE_NOT_ON_ROOT,
 		.read_u64 = cpu_uclamp_ls_read_u64,
 		.write_u64 = cpu_uclamp_ls_write_u64,
+	},
+#endif
+#ifdef CPUCTL_WALT_COLOC
+	{
+		.name = "uclamp.colocate",
+		.flags = CFTYPE_NOT_ON_ROOT,
+		.read_u64 = cpu_colocate_read_u64,
+		.write_u64 = cpu_colocate_write_u64,
+	},
+	{
+		.name = "uclamp.sched_boost_no_override",
+		.flags = CFTYPE_NOT_ON_ROOT,
+		.read_u64 = cpu_sched_boost_no_override_read_u64,
+		.write_u64 = cpu_sched_boost_no_override_write_u64,
 	},
 #endif
 	{ }	/* terminate */

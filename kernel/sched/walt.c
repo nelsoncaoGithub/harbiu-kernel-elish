@@ -2993,12 +2993,12 @@ void add_new_task_to_grp(struct task_struct *new)
 	struct related_thread_group *grp;
 
 	/*
-	 * If the task does not belong to colocated schedtune
+	 * If the task does not belong to a colocated schedtune/cpuctl
 	 * cgroup, nothing to do. We are checking this without
 	 * lock. Even if there is a race, it will be added
 	 * to the co-located cgroup via cgroup attach.
 	 */
-	if (!schedtune_task_colocated(new))
+	if (!task_cgroup_colocated(new))
 		return;
 
 	grp = lookup_related_thread_group(DEFAULT_CGROUP_COLOC_ID);
@@ -3009,7 +3009,7 @@ void add_new_task_to_grp(struct task_struct *new)
 	 * group. or it might have taken out from the colocated schedtune
 	 * cgroup. check these conditions under lock.
 	 */
-	if (!schedtune_task_colocated(new) || new->grp) {
+	if (!task_cgroup_colocated(new) || new->grp) {
 		write_unlock_irqrestore(&related_thread_group_lock, flags);
 		return;
 	}
@@ -3080,7 +3080,7 @@ unsigned int sched_get_group_id(struct task_struct *p)
 	return group_id;
 }
 
-#if defined(CONFIG_SCHED_TUNE)
+#if defined(CONFIG_SCHED_TUNE) || defined(CPUCTL_WALT_COLOC)
 /*
  * We create a default colocation group at boot. There is no need to
  * synchronize tasks between cgroups at creation time because the
@@ -3110,6 +3110,23 @@ late_initcall(create_default_coloc_group);
 int sync_cgroup_colocation(struct task_struct *p, bool insert)
 {
 	unsigned int grp_id = insert ? DEFAULT_CGROUP_COLOC_ID : 0;
+
+	/*
+	 * Leaving a colocated cgroup must only undo what cgroup colocation
+	 * did: do not rip a task out of a group that was set explicitly via
+	 * /proc/<pid>/sched_group_id.
+	 */
+	if (!insert) {
+		struct related_thread_group *grp;
+		bool other;
+
+		rcu_read_lock();
+		grp = task_related_thread_group(p);
+		other = grp && grp->id != DEFAULT_CGROUP_COLOC_ID;
+		rcu_read_unlock();
+		if (other)
+			return 0;
+	}
 
 	return __sched_set_group_id(p, grp_id);
 }

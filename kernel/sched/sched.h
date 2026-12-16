@@ -73,6 +73,16 @@
 # include <asm/paravirt.h>
 #endif
 
+/*
+ * WALT colocation / sched_boost_no_override on the cpu cgroup
+ * (cpu.uclamp.colocate, cpu.uclamp.sched_boost_no_override).  SCHED_TUNE and
+ * UCLAMP_TASK are mutually exclusive, tune.c provides the same knobs there.
+ */
+#if defined(CONFIG_SCHED_WALT) && defined(CONFIG_UCLAMP_TASK_GROUP) && \
+	!defined(CONFIG_SCHED_TUNE)
+#define CPUCTL_WALT_COLOC	1
+#endif
+
 #include "cpupri.h"
 #include "cpudeadline.h"
 
@@ -460,6 +470,14 @@ struct task_group {
 
 	struct cfs_bandwidth	cfs_bandwidth;
 
+#ifdef CPUCTL_WALT_COLOC
+	bool			colocate;
+	/* colocate is write-once, like schedtune.colocate */
+	bool			colocate_update_disabled;
+	bool			sched_boost_no_override;
+	/* set while conservative boost is on, for groups that did not opt out */
+	bool			sched_boost_disabled;
+#endif
 #ifdef CONFIG_UCLAMP_TASK_GROUP
 	/* The two decimal precision [%] value requested from user-space */
 	unsigned int		uclamp_pct[UCLAMP_CNT];
@@ -3044,9 +3062,20 @@ extern int sync_cgroup_colocation(struct task_struct *p, bool insert);
 extern bool schedtune_task_colocated(struct task_struct *p);
 extern void update_cgroup_boost_settings(void);
 extern void restore_cgroup_boost_settings(void);
+static inline bool task_cgroup_colocated(struct task_struct *p)
+{
+	return schedtune_task_colocated(p);
+}
+
+#elif defined(CPUCTL_WALT_COLOC)
+extern bool task_sched_boost(struct task_struct *p);
+extern int sync_cgroup_colocation(struct task_struct *p, bool insert);
+extern bool task_cgroup_colocated(struct task_struct *p);
+extern void update_cgroup_boost_settings(void);
+extern void restore_cgroup_boost_settings(void);
 
 #else
-static inline bool schedtune_task_colocated(struct task_struct *p)
+static inline bool task_cgroup_colocated(struct task_struct *p)
 {
 	return false;
 }
