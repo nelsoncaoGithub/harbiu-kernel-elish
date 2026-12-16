@@ -604,46 +604,21 @@ int game_ip_task(struct task_struct *p)
 }
 
 /*
- * XR_VIP_TASK: set/cleared by xr_fbt (/dev/xr_fbt nr7 schedType=2).  The flag
- * word is also modified by migt itself with plain RMW; our own set/clear use
- * a cmpxchg loop so they at least cannot lose each other.
+ * Out-of-band VIP (pkg.migt.xr_vip): its own atomic word, so it cannot race
+ * with the plain RMW users of pkg.migt.flag.  Reset at fork in
+ * init_task_runtime_info(); owners (xr_fbt, metis_compat) clear it themselves.
  */
-void migt_set_xr_vip(struct task_struct *p)
+void migt_set_xr_vip(struct task_struct *p, int src)
 {
-	u32 *f = (u32 *)&p->pkg.migt.flag;
-	u32 old, new;
-
-	do {
-		old = READ_ONCE(*f);
-		new = old | MASK_XR_VTASK;
-	} while (cmpxchg(f, old, new) != old);
+	atomic_or(src, &p->pkg.migt.xr_vip);
 }
 EXPORT_SYMBOL(migt_set_xr_vip);
 
-void migt_clear_xr_vip(struct task_struct *p)
+void migt_clear_xr_vip(struct task_struct *p, int src)
 {
-	u32 *f = (u32 *)&p->pkg.migt.flag;
-	u32 old, new;
-
-	do {
-		old = READ_ONCE(*f);
-		new = old & ~MASK_XR_VTASK;
-	} while (cmpxchg(f, old, new) != old);
+	atomic_andnot(src, &p->pkg.migt.xr_vip);
 }
 EXPORT_SYMBOL(migt_clear_xr_vip);
-
-/*
- * Global reset path (pkg_interface.c): re-init migt state but keep the xr_fbt
- * VIP bit, whose lifetime is owned by xr_fbt, not by the migt monitor.
- */
-void migt_monitor_reinit(struct task_struct *p)
-{
-	u32 keep = READ_ONCE(p->pkg.migt.flag) & MASK_XR_VTASK;
-
-	migt_monitor_init(p);
-	if (keep)
-		migt_set_xr_vip(p);
-}
 
 int __game_vip_task(struct task_struct *p)
 {
@@ -668,7 +643,7 @@ int game_vip_task(struct task_struct *p)
 {
 	unsigned long boost_end = p->pkg.migt.boost_end;
 
-	if (p->pkg.migt.flag & MASK_XR_VTASK)
+	if (atomic_read(&p->pkg.migt.xr_vip))
 		return 1;
 
 	if (!migt_enable()) {

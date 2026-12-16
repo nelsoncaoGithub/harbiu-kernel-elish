@@ -114,13 +114,14 @@ struct xr_qos_req {
 static int qos_rt;
 /*
  * qos_vip：VIP 开关，默认 1（报告 44 §2.12.1）。
- *   1：nr7 level 6..10 + schedType=2（VIP）时给线程置 migt 的 XR_VIP_TASK 位，
+ *   1：nr7 level 6..10 + schedType=2（VIP）时给线程置 migt 的 xr_vip 字段(XR_VIP_SRC_FBT)，
  *      让 game_vip_task() 认它（fair.c 选核：中核起选、空闲核优先）。
  *   0：VIP 分支退回 v2 的"只存储"行为。1 -> 0 时立即清掉本驱动置过的全部 VIP 位。
  * 与 qos_rt 相互独立。
  */
 static int qos_vip = 1;
 static int rt_per_uid_max = 4;
+static int vip_per_uid_max = 16;	/* [加固] 非特权 uid 的 VIP 线程数上限，默认 16 */
 static int debug;
 static bool xr_inited;	/* init 完成后才允许 qos_rt 回调去碰跟踪表 */
 
@@ -130,6 +131,7 @@ static atomic_t c_rt_clr = ATOMIC_INIT(0);	/* 撤销本驱动 RT 记录的次数
 static atomic_t c_rt_foreign = ATOMIC_INIT(0);	/* 目标已是别人的 RT/DL，或已被别人改过 */
 static atomic_t c_rt_err = ATOMIC_INIT(0);	/* sched_setscheduler_nocheck 失败 */
 static atomic_t c_vip = ATOMIC_INIT(0);		/* 实际置 VIP 位的次数（新增置位或换线程） */
+static atomic_t c_vip_capped = ATOMIC_INIT(0);	/* 超过 vip_per_uid_max，只存储 */
 static atomic_t c_vip_clr = ATOMIC_INIT(0);	/* 撤销本驱动 VIP 记录的次数 */
 static atomic_t c_rt_capped = ATOMIC_INIT(0);	/* 超过 rt_per_uid_max，只存储 */
 static atomic_t c_store_only = ATOMIC_INIT(0);	/* nr7 只存储、未改调度 */
@@ -165,6 +167,7 @@ module_param_cb(cnt_rt_clr, &xr_cnt_ops, &c_rt_clr, 0444);
 module_param_cb(cnt_rt_foreign, &xr_cnt_ops, &c_rt_foreign, 0444);
 module_param_cb(cnt_rt_err, &xr_cnt_ops, &c_rt_err, 0444);
 module_param_cb(cnt_vip, &xr_cnt_ops, &c_vip, 0444);
+module_param_cb(cnt_vip_capped, &xr_cnt_ops, &c_vip_capped, 0444);
 module_param_cb(cnt_vip_clr, &xr_cnt_ops, &c_vip_clr, 0444);
 module_param_cb(cnt_rt_capped, &xr_cnt_ops, &c_rt_capped, 0444);
 module_param_cb(cnt_store_only, &xr_cnt_ops, &c_store_only, 0444);
@@ -198,6 +201,24 @@ static const struct kernel_param_ops xr_rt_per_uid_ops = {
 	.set = xr_rt_per_uid_set,
 	.get = param_get_int,
 };
+static int xr_vip_per_uid_set(const char *val, const struct kernel_param *kp)
+{
+	int v;
+	int ret;
+
+	ret = kstrtoint(val, 0, &v);
+	if (ret)
+		return ret;
+	WRITE_ONCE(vip_per_uid_max, clamp(v, 1, XR_RT_PER_UID_MAX));
+	return 0;
+}
+
+static const struct kernel_param_ops xr_vip_per_uid_ops = {
+	.set = xr_vip_per_uid_set,
+	.get = param_get_int,
+};
+module_param_cb(vip_per_uid_max, &xr_vip_per_uid_ops, &vip_per_uid_max, 0644);
+MODULE_PARM_DESC(vip_per_uid_max, "max driver-set VIP threads per unprivileged uid, 1..64 (default 16)");
 module_param_cb(rt_per_uid_max, &xr_rt_per_uid_ops, &rt_per_uid_max, 0644);
 MODULE_PARM_DESC(rt_per_uid_max, "max driver-set RT threads per unprivileged uid, 1..64 (default 4)");
 
@@ -229,12 +250,13 @@ struct xr_ent {
 	struct pid *pid;		/* PIDTYPE_PID；NULL 表示空槽 */
 	struct pid *tgid;		/* PIDTYPE_TGID，用于 nr8 按进程汇总 */
 	struct task_struct *task;	/* own_rt 时持有引用：被设 RT 的线程；否则 NULL */
-	struct task_struct *vtask;	/* 非 NULL = 本驱动给它置了 XR_VIP_TASK 位，持有引用 */
+	struct task_struct *vtask;	/* 非 NULL = 本驱动给它置了 xr_vip 字段(XR_VIP_SRC_FBT)，持有引用 */
 	kuid_t uid;			/* 新建条目时目标线程的 uid，用于配额 */
 	u32 qos;			/* 最近一次 nr7 写入的完整 qos_mask */
 	int saved_policy;		/* own_rt 时：设 RT 前的 policy（NORMAL/BATCH/IDLE） */
 	u8 saved_rof;			/* own_rt 时：设 RT 前的 sched_reset_on_fork */
 	u8 own_rt;			/* 1 = RT 是本驱动设置的 */
+	u8 vip_app;			/* vtask 由非特权调用者触发：计入 vip_per_uid_max */
 	u8 rt_app;			/* own_rt 且由非特权调用者触发：计入 rt_per_uid_max */
 	u8 app_ent;			/* 条目由非特权调用者新建：计入 XR_ENT_PER_UID */
 	u8 async;			/* nr11 标志，只存储 */
@@ -270,6 +292,19 @@ static int xr_app_ent_count(kuid_t u)
 
 	for (i = 0; i < XR_TBL_SIZE; i++)
 		if (xr_tbl[i].pid && xr_tbl[i].app_ent && uid_eq(xr_tbl[i].uid, u))
+			n++;
+	return n;
+}
+
+/* 调用方持有 xr_lock：该 uid 名下由非特权调用者触发的 VIP 线程数 */
+static int xr_app_vip_count(kuid_t u)
+{
+	int i;
+	int n = 0;
+
+	for (i = 0; i < XR_TBL_SIZE; i++)
+		if (xr_tbl[i].pid && xr_tbl[i].vtask && xr_tbl[i].vip_app &&
+		    uid_eq(xr_tbl[i].uid, u))
 			n++;
 	return n;
 }
@@ -385,7 +420,7 @@ static void xr_restore(struct xr_ent *e)
 }
 
 /*
- * 撤销 VIP 记录：清掉 vtask 上的 XR_VIP_TASK 位并放引用。
+ * 撤销 VIP 记录：清掉 vtask 上的 xr_vip 字段(XR_VIP_SRC_FBT)并放引用。
  * 按 task_struct（而不是 pid 当前映射的 task）清，理由同 xr_restore（S5）：
  * 线程 exec 后 pid 映射变了，位仍在原 task_struct 上。线程已退出时清位无害
  * （task_struct 被我们持有的引用钉住），所以不需要先判断存活。
@@ -397,8 +432,9 @@ static void xr_vip_clear(struct xr_ent *e)
 
 	if (!p)
 		return;
-	migt_clear_xr_vip(p);
+	migt_clear_xr_vip(p, XR_VIP_SRC_FBT);
 	e->vtask = NULL;
+	e->vip_app = 0;
 	atomic_inc(&c_vip_clr);
 	put_task_struct(p);
 }
@@ -406,22 +442,27 @@ static void xr_vip_clear(struct xr_ent *e)
 /*
  * [官方] sheng nr7 第 10 步：level 6..10 + schedType=2 -> set_vip_task_common
  * （metis bit17，"调度优先 VIP"），不改 policy/prio。
- * [适配] 4.19 没有 metis：置 migt 的 XR_VIP_TASK 位（pkg_stat.h），
+ * [适配] 4.19 没有 metis：置 migt 的 xr_vip 字段(XR_VIP_SRC_FBT)（pkg_stat.h），
  *   game_vip_task() 开头认这一位，不受 migt_enable() 影响。不调用
  *   mi_vip_task_req()：它最长 60 s、游戏模式下被忽略、还会污染 mi_dynamic_vip_num。
  * 幂等：同一线程重复下发时重新置位一次（位被别的 migt 路径误清时能自愈）。
  */
-static void xr_apply_vip(struct xr_ent *e, struct task_struct *p)
+static void xr_apply_vip(struct xr_ent *e, struct task_struct *p, bool app)
 {
 	if (e->vtask && e->vtask != p)
 		xr_vip_clear(e);	/* S5：pid 已因 exec 换了 task */
 
 	if (!e->vtask) {
+		if (app && xr_app_vip_count(e->uid) >= READ_ONCE(vip_per_uid_max)) {
+			atomic_inc(&c_vip_capped);	/* 只存储 */
+			return;
+		}
 		get_task_struct(p);
+		e->vip_app = app;
 		e->vtask = p;
 		atomic_inc(&c_vip);
 	}
-	migt_set_xr_vip(p);
+	migt_set_xr_vip(p, XR_VIP_SRC_FBT);
 }
 
 /*
@@ -528,7 +569,7 @@ static void xr_release_all(bool rt, bool vip, bool drop)
  *   - own_rt 且 pid 当前映射的 task 不再是我们设 RT 的那个 task（线程已死，
  *     或因 exec 换了 pid，S5）：xr_restore。死线程只放引用；exec 后仍存活
  *     的线程若仍是本驱动设的状态，则恢复原 policy，不让 RT 遗留。
- *   - vtask 同理：线程已死或 exec 换了 pid，清 XR_VIP_TASK 位并放引用。
+ *   - vtask 同理：线程已死或 exec 换了 pid，清 xr_vip 字段(XR_VIP_SRC_FBT)并放引用。
  *   - pid 已无 task：释放条目。
  * 表空时不再重排，下一次新增条目时由 xr_ent_alloc 重新排队。
  */
@@ -617,7 +658,7 @@ static const struct kernel_param_ops xr_qos_vip_ops = {
 	.get = param_get_int,
 };
 module_param_cb(qos_vip, &xr_qos_vip_ops, &qos_vip, 0644);
-MODULE_PARM_DESC(qos_vip, "1: set migt XR_VIP_TASK for nr7 level 6..10 + VIP; 0: store only, clears existing (default 1)");
+MODULE_PARM_DESC(qos_vip, "1: set migt xr_vip for nr7 level 6..10 + VIP; 0: store only, clears existing (default 1)");
 
 /* ------------------------------------------------------------------------ */
 /* 目标解析与权限                                                            */
@@ -696,7 +737,7 @@ static int xr_resolve(pid_t tid, struct task_struct **out)
  *      再收到同值时本驱动会给它设 RT，而官方不会）。
  *   2. level 0 -> RESET：restore_qos_sched。
  *   3. level 6..10 + RT -> RR rt_priority 1（v3：区间与 sheng 对齐，原为 7..10）。
- *   4. level 6..10 + VIP(schedType=2) -> 置 migt XR_VIP_TASK（qos_vip=1 时）。
+ *   4. level 6..10 + VIP(schedType=2) -> 置 migt xr_vip（qos_vip=1 时）。
  *   5. UPDATE 到不需要 RT 的值（level<6，或 schedType!=1）-> 恢复原 policy；
  *      不再需要 VIP 的值 -> 清 VIP 位。
  *      [修正] 官方 RT->VIP 时只清了"已设 RT"标记却不恢复 policy，线程会一直停在
@@ -808,7 +849,7 @@ static long xr_set_tid_qos(void __user *uarg)
 		did = true;
 	}
 	if (want_vip && READ_ONCE(qos_vip)) {
-		xr_apply_vip(e, p);
+		xr_apply_vip(e, p, app);
 		did = true;
 	}
 	if (!did)

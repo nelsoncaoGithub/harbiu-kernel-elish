@@ -891,8 +891,8 @@ static void set_traced_window(int window_idx)
 				tsk->pkg.big_cluster_runtime[window_idx];
 			tsk->pkg.little_cluster_runtime[HISTORY_ITMES + 1] =
 				tsk->pkg.little_cluster_runtime[window_idx];
-			/*reset migt sched data (keeps the xr_fbt VIP bit)*/
-			migt_monitor_reinit(tsk);
+			/*reset migt sched data*/
+			migt_monitor_init(tsk);
 		}
 	}
 	rcu_read_unlock();

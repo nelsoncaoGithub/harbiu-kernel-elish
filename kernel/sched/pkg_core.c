@@ -270,6 +270,7 @@ void init_task_runtime_info(struct task_struct *tsk)
 		tsk->pkg.millet_freeze_flag = 0;
 #endif
 		migt_monitor_init(tsk);
+		atomic_set(&tsk->pkg.migt.xr_vip, 0);	/* fork: do not inherit */
 	}
 }
 EXPORT_SYMBOL(init_task_runtime_info);
