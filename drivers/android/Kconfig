@@ -71,3 +71,13 @@ config BINDER_OPT
 endif # if ANDROID
 
 endmenu
+
+config BINDER_PRIO
+	bool "Whitelist SCHED_FIFO boost for binder transactions (sheng binder_prio)"
+	depends on ANDROID_BINDER_IPC
+	help
+	  Port of the Xiaomi binder_prio module: binder threads serving
+	  whitelisted RT callers (cameraserver, home RenderThread, systemui,
+	  surfaceflinger, ... and oneway whitelisted triples) run SCHED_FIFO
+	  with SCHED_RESET_ON_FORK for the duration of the transaction.
+	  Runtime switch: /proc/sys/kernel/binder_prio_enable (default 1).

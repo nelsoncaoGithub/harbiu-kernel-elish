@@ -579,6 +579,9 @@ struct binder_proc {
 	int requested_threads_started;
 	int tmp_ref;
 	struct binder_priority default_priority;
+#ifdef CONFIG_BINDER_PRIO
+	bool prio_sf_rt;
+#endif
 	struct dentry *debugfs_entry;
 #ifdef CONFIG_XIAOMI_MIUI
 	struct dentry *debugfs_transaction_entry;
@@ -679,6 +682,10 @@ struct binder_transaction {
 	struct binder_priority	priority;
 	struct binder_priority	saved_priority;
 	bool    set_priority_called;
+#ifdef CONFIG_BINDER_PRIO
+	u8	prio_force;
+	u8	prio_force_rt;
+#endif
 	kuid_t	sender_euid;
 	binder_uintptr_t security_ctx;
 	/**
@@ -689,6 +696,8 @@ struct binder_transaction {
 	 */
 	spinlock_t lock;
 };
+
+#include "binder_prio.h"
 
 /**
  * struct binder_object - union of flat binder object types
@@ -1339,6 +1348,7 @@ static void binder_transaction_priority(struct task_struct *task,
 	}
 
 	binder_set_priority(task, desired_prio);
+	binder_prio_apply(task, t);
 
 #ifdef CONFIG_MI_SCHED
 	mi_binder_set_vip_hook(t, task);
@@ -3595,6 +3605,9 @@ static void binder_transaction(struct binder_proc *proc,
 		t->priority = target_proc->default_priority;
 	}
 
+	binder_prio_trans(target_proc, thread, reply);
+	binder_prio_classify(t, thread, target_proc, reply);
+
 	if (target_node && target_node->txn_security_ctx) {
 		u32 secid;
 		size_t added_size;
@@ -4672,7 +4685,7 @@ retry:
 #ifdef CONFIG_MI_SCHED
 		mi_binder_restore_vip_hook(NULL, current);
 #endif
-		binder_restore_priority(current, proc->default_priority);
+		binder_restore_priority(current, binder_prio_default(proc));
 	}
 
 	if (non_block) {
@@ -7165,6 +7178,8 @@ static int __init binder_init(void)
 	ret = binder_alloc_shrinker_init();
 	if (ret)
 		return ret;
+
+	binder_prio_init();
 
 	atomic_set(&binder_transaction_log.cur, ~0U);
 	atomic_set(&binder_transaction_log_failed.cur, ~0U);
