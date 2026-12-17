@@ -168,6 +168,7 @@ enum print_reason {
 
 /* used for bq charge pump solution */
 #define MAIN_CHG_SUSPEND_VOTER			"MAIN_CHG_SUSPEND_VOTER"
+#define BYPASS_VOTER			"BYPASS_VOTER"
 #define PD_VERIFED_VOTER		"PD_VERIFED_VOTER"
 #define WIRELESS_BY_USB_IN_VOTER		"WIRELESS_BY_USB_IN_VOTER"
 
@@ -715,6 +716,7 @@ struct smb_charger {
 	struct delayed_work	cc_un_compliant_charge_work;
 	struct delayed_work	clean_cp_to_sw_work;
 	struct delayed_work     check_init_boot;
+	struct delayed_work	bypass_work;
 
 	struct alarm		lpd_recheck_timer;
 	struct alarm		moisture_protection_alarm;
@@ -995,6 +997,8 @@ struct smb_charger {
 	bool			flag_second_ffc_term_current;
 
 	int			night_chg_flag;
+	bool			bypass_active;
+	struct mutex		bypass_lock;
 	u8			apsd_stats;
 	bool			has_dp;
 };
@@ -1059,6 +1063,11 @@ irqreturn_t usbin_ov_irq_handler(int irq, void *data);
 irqreturn_t sdam_sts_change_irq_handler(int irq, void *data);
 int smblib_get_prop_input_suspend(struct smb_charger *chg,
 				union power_supply_propval *val);
+int smblib_get_prop_bypass_charging(struct smb_charger *chg,
+				union power_supply_propval *val);
+int smblib_set_prop_bypass_charging(struct smb_charger *chg,
+				const union power_supply_propval *val);
+void smblib_bypass_exit(struct smb_charger *chg, const char *reason);
 int smblib_get_prop_battery_input_suspend(struct smb_charger *chg,
 				union power_supply_propval *val);
 int smblib_get_prop_batt_present(struct smb_charger *chg,

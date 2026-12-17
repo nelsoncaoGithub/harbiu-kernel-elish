@@ -2402,8 +2402,10 @@ int smblib_get_prop_input_suspend(struct smb_charger *chg,
 int smblib_get_prop_battery_input_suspend(struct smb_charger *chg,
 				  union power_supply_propval *val)
 {
+	/* report bypass like night charging so that pdpm backs off from CP */
 	val->intval
-		= (get_client_vote(chg->fcc_votable, USER_VOTER) == 0);
+		= (get_client_vote(chg->fcc_votable, USER_VOTER) == 0)
+		 || chg->bypass_active;
 	return 0;
 }
 
@@ -2625,6 +2627,12 @@ int smblib_get_prop_batt_status(struct smb_charger *chg,
 	if (chg->use_bq_pump && !chg->six_pin_step_charge_enable
 			&& is_client_vote_enabled_locked(chg->chg_disable_votable,
 				AFTER_FFC_VOTER)) {
+		val->intval = POWER_SUPPLY_STATUS_CHARGING;
+		return 0;
+	}
+
+	/* bypass charging: adapter powers the system, still show Charging */
+	if (chg->bypass_active) {
 		val->intval = POWER_SUPPLY_STATUS_CHARGING;
 		return 0;
 	}
@@ -3179,6 +3187,164 @@ int smblib_set_prop_input_suspend(struct smb_charger *chg,
 	return rc;
 }
 
+/*
+ * Custom enhancement (not an official Xiaomi interface): bypass charging.
+ * Keep the USB input and BATFET untouched, only stop charging the battery by
+ * voting FCC=0 and CHG_DISABLE with BYPASS_VOTER.
+ */
+#define BYPASS_MIN_SOC			30
+#define BYPASS_ENTER_SOC_MARGIN		5
+#define BYPASS_MIN_TEMP			50	/* 0.1 degC */
+#define BYPASS_MAX_TEMP			450	/* 0.1 degC */
+#define BYPASS_ENTER_MIN_VBAT_UV	3700000
+#define BYPASS_EXIT_MIN_VBAT_UV		3500000
+#define BYPASS_MIN_ICL_UA		2000000
+#define BYPASS_WORK_PERIOD_MS		5000
+
+/* caller must hold chg->bypass_lock */
+static void smblib_bypass_exit_locked(struct smb_charger *chg,
+		const char *reason)
+{
+	if (!chg->bypass_active)
+		return;
+
+	chg->bypass_active = false;
+	cancel_delayed_work(&chg->bypass_work);
+	vote(chg->fcc_votable, BYPASS_VOTER, false, 0);
+	vote(chg->chg_disable_votable, BYPASS_VOTER, false, 0);
+	pr_info("bypass: exit, reason: %s\n", reason);
+	power_supply_changed(chg->batt_psy);
+}
+
+void smblib_bypass_exit(struct smb_charger *chg, const char *reason)
+{
+	mutex_lock(&chg->bypass_lock);
+	smblib_bypass_exit_locked(chg, reason);
+	mutex_unlock(&chg->bypass_lock);
+}
+
+/* returns NULL if bypass conditions are satisfied, else the reason */
+static const char *smblib_bypass_check(struct smb_charger *chg, bool enter)
+{
+	union power_supply_propval pval = {0, };
+	int rc;
+
+	rc = smblib_get_prop_usb_present(chg, &pval);
+	if (rc < 0 || !pval.intval)
+		return "usb not present";
+
+	if (get_client_vote(chg->usb_icl_votable, USER_VOTER) == 0
+			|| get_client_vote(chg->usb_icl_votable,
+					MAIN_CHG_SUSPEND_VOTER) == 0)
+		return "usb input suspended";
+
+	rc = smblib_get_prop_batt_capacity(chg, &pval);
+	if (rc < 0)
+		return "read soc failed";
+	if (pval.intval < (enter ?
+			BYPASS_MIN_SOC + BYPASS_ENTER_SOC_MARGIN :
+			BYPASS_MIN_SOC))
+		return "soc too low";
+
+	rc = smblib_get_prop_from_bms(chg, POWER_SUPPLY_PROP_TEMP, &pval);
+	if (rc < 0)
+		return "read temp failed";
+	if (pval.intval < BYPASS_MIN_TEMP || pval.intval > BYPASS_MAX_TEMP)
+		return "battery temp out of range";
+
+	rc = smblib_get_prop_from_bms(chg, POWER_SUPPLY_PROP_VOLTAGE_NOW,
+					&pval);
+	if (rc < 0)
+		return "read vbat failed";
+	if (pval.intval < (enter ? BYPASS_ENTER_MIN_VBAT_UV :
+			BYPASS_EXIT_MIN_VBAT_UV))
+		return "vbat too low";
+
+	if (enter) {
+		rc = smblib_get_prop_input_current_settled(chg, &pval);
+		if (rc < 0 || (!chg->pd_active &&
+				pval.intval < BYPASS_MIN_ICL_UA))
+			return "adapter too weak";
+	}
+
+	return NULL;
+}
+
+static void smblib_bypass_work(struct work_struct *work)
+{
+	struct smb_charger *chg = container_of(work, struct smb_charger,
+					bypass_work.work);
+	const char *reason;
+
+	mutex_lock(&chg->bypass_lock);
+	if (!chg->bypass_active)
+		goto out;
+
+	reason = smblib_bypass_check(chg, false);
+	if (reason)
+		smblib_bypass_exit_locked(chg, reason);
+	else
+		schedule_delayed_work(&chg->bypass_work,
+				msecs_to_jiffies(BYPASS_WORK_PERIOD_MS));
+out:
+	mutex_unlock(&chg->bypass_lock);
+}
+
+int smblib_get_prop_bypass_charging(struct smb_charger *chg,
+				  union power_supply_propval *val)
+{
+	val->intval = chg->bypass_active;
+	return 0;
+}
+
+int smblib_set_prop_bypass_charging(struct smb_charger *chg,
+		const union power_supply_propval *val)
+{
+	const char *reason;
+	int rc = 0;
+
+	if (!chg->fcc_votable || !chg->chg_disable_votable)
+		return -ENODEV;
+
+	if (!val->intval) {
+		smblib_bypass_exit(chg, "user request");
+		return 0;
+	}
+
+	mutex_lock(&chg->bypass_lock);
+	if (chg->bypass_active)
+		goto out;
+
+	reason = smblib_bypass_check(chg, true);
+	if (reason) {
+		pr_info("bypass: enter refused, reason: %s\n", reason);
+		rc = -EOPNOTSUPP;
+		goto out;
+	}
+
+	rc = vote(chg->fcc_votable, BYPASS_VOTER, true, 0);
+	if (rc < 0)
+		goto fail;
+	rc = vote(chg->chg_disable_votable, BYPASS_VOTER, true, 0);
+	if (rc < 0)
+		goto fail;
+
+	chg->bypass_active = true;
+	schedule_delayed_work(&chg->bypass_work,
+			msecs_to_jiffies(BYPASS_WORK_PERIOD_MS));
+	pr_info("bypass: enter, fcc=0 chg_disable=1\n");
+	power_supply_changed(chg->batt_psy);
+	goto out;
+
+fail:
+	vote(chg->fcc_votable, BYPASS_VOTER, false, 0);
+	vote(chg->chg_disable_votable, BYPASS_VOTER, false, 0);
+	pr_info("bypass: enter failed rc=%d, rolled back\n", rc);
+out:
+	mutex_unlock(&chg->bypass_lock);
+	return rc;
+}
+
 int smblib_set_prop_battery_input_suspend(struct smb_charger *chg,
 		const union power_supply_propval *val)
 {
@@ -3717,8 +3883,9 @@ int smblib_night_charging_func(struct smb_charger *chg,
 
 	rc = smblib_get_prop_batt_capacity(chg, &pval);
 	capacity = pval.intval;
-	rc = smblib_get_prop_battery_input_suspend(chg, &pval);
-	battery_input_suspend = pval.intval;
+	/* only look at night charging's own vote, not bypass charging */
+	battery_input_suspend
+		= (get_client_vote(chg->fcc_votable, USER_VOTER) == 0);
 	if (chg->night_chg_flag) {
 		pr_info("nchg_func:capacity:%d, battery_input_suspend:%d.\n",
 				capacity, battery_input_suspend);
@@ -5562,6 +5729,11 @@ int smblib_get_prop_usb_online(struct smb_charger *chg,
 	if (chg->use_bq_pump && !chg->six_pin_step_charge_enable
 		&& is_client_vote_enabled_locked(chg->chg_disable_votable,
 			AFTER_FFC_VOTER)) {
+		val->intval = true;
+		return rc;
+	}
+
+	if (chg->bypass_active) {
 		val->intval = true;
 		return rc;
 	}
@@ -9752,6 +9924,7 @@ static void typec_src_removal(struct smb_charger *chg)
 	vote(chg->usb_icl_votable, MAIN_CHG_SUSPEND_VOTER, false, 0);
 	vote(chg->usb_icl_votable, WIRELESS_BY_USB_IN_VOTER, false, 0);
 	vote(chg->chg_disable_votable, AFTER_FFC_VOTER, false, 0);
+	smblib_bypass_exit(chg, "usb removed");
 	/* clear chg_awake wakeup source when typec removal */
 	vote(chg->awake_votable, CHG_AWAKE_VOTER, false, 0);
 	/* reset USBOV votes and cancel work */
@@ -12464,6 +12637,8 @@ int smblib_init(struct smb_charger *chg)
 	INIT_DELAYED_WORK(&chg->cc_un_compliant_charge_work, smblib_cc_un_compliant_charge_work);
 	INIT_DELAYED_WORK(&chg->clean_cp_to_sw_work, smblib_clean_cp_to_sw_work);
 	INIT_DELAYED_WORK(&chg->check_init_boot, smb_check_init_boot);
+	INIT_DELAYED_WORK(&chg->bypass_work, smblib_bypass_work);
+	mutex_init(&chg->bypass_lock);
 
 	if (chg->wa_flags & CHG_TERMINATION_WA) {
 		INIT_WORK(&chg->chg_termination_work,
@@ -12644,6 +12819,7 @@ int smblib_deinit(struct smb_charger *chg)
 		cancel_delayed_work_sync(&chg->six_pin_batt_step_chg_work);
 		cancel_delayed_work_sync(&chg->pr_swap_detach_work);
 		cancel_delayed_work_sync(&chg->reg_work);
+		cancel_delayed_work_sync(&chg->bypass_work);
 #if (!defined CONFIG_FUEL_GAUGE_BQ27Z561) && (!defined CONFIG_DUAL_FUEL_GAUGE_BQ27Z561)
 		cancel_delayed_work_sync(&chg->reduce_fcc_work);
 #endif

@@ -2985,6 +2985,7 @@ static int smb5_init_wireless_psy(struct smb5 *chip)
 static enum power_supply_property smb5_batt_props[] = {
 	POWER_SUPPLY_PROP_INPUT_SUSPEND,
 	POWER_SUPPLY_PROP_BATTERY_INPUT_SUSPEND,
+	POWER_SUPPLY_PROP_BYPASS_CHARGING,
 	POWER_SUPPLY_PROP_STATUS,
 	POWER_SUPPLY_PROP_HEALTH,
 	POWER_SUPPLY_PROP_PRESENT,
@@ -3055,6 +3056,9 @@ static int smb5_batt_get_prop(struct power_supply *psy,
 		break;
 	case POWER_SUPPLY_PROP_BATTERY_INPUT_SUSPEND:
 		rc = smblib_get_prop_battery_input_suspend(chg, val);
+		break;
+	case POWER_SUPPLY_PROP_BYPASS_CHARGING:
+		rc = smblib_get_prop_bypass_charging(chg, val);
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_TYPE:
 		rc = smblib_get_prop_batt_charge_type(chg, val);
@@ -3246,6 +3250,9 @@ static int smb5_batt_set_prop(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_BATTERY_INPUT_SUSPEND:
 		rc = smblib_set_prop_battery_input_suspend(chg, val);
 		break;
+	case POWER_SUPPLY_PROP_BYPASS_CHARGING:
+		rc = smblib_set_prop_bypass_charging(chg, val);
+		break;
 	case POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT:
 		rc = smblib_set_prop_system_temp_level(chg, val);
 		break;
@@ -3382,6 +3389,7 @@ static int smb5_batt_prop_is_writeable(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_WARM_FAKE_CHARGING:
 	case POWER_SUPPLY_PROP_RECHARGE_VBAT:
 	case POWER_SUPPLY_PROP_NIGHT_CHARGING:
+	case POWER_SUPPLY_PROP_BYPASS_CHARGING:
 		return 1;
 	default:
 		break;
