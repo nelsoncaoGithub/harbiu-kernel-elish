@@ -40,6 +40,62 @@ static DEFINE_SPINLOCK(suspend_lock);
  * frame length, but less than the idle timer.
  */
 #define CEILING			50000
+/*
+ * "gov-fast" runtime knobs (all under
+ * /sys/module/governor_msm_adreno_tz/parameters/). Setting gov_fast=0 restores
+ * the stock algorithm exactly; no vendor-visible struct/ABI is touched.
+ */
+static bool gov_fast = true;
+module_param(gov_fast, bool, 0644);
+MODULE_PARM_DESC(gov_fast, "master switch for the faster up-scaling tweaks");
+
+/* C1: burst to the top level when busy time exceeds this (stock: 50000us) */
+static unsigned int gov_ceil_us = 18000;
+module_param(gov_ceil_us, uint, 0644);
+MODULE_PARM_DESC(gov_ceil_us, "busy us (10000..50000) that triggers burst to top");
+
+/* C1: a sample only counts as saturated if busy*100 >= total*gov_sat_pct */
+static unsigned int gov_sat_pct = 90;
+module_param(gov_sat_pct, uint, 0644);
+MODULE_PARM_DESC(gov_sat_pct, "busy pct (0..100) for a sample to count as saturated");
+
+/* C1: also accumulate busy time over consecutive saturated samples */
+static bool gov_streak = true;
+module_param(gov_streak, bool, 0644);
+MODULE_PARM_DESC(gov_streak, "accumulate busy over consecutive saturated samples");
+
+/* C4: levels to jump on burst, 0 = straight to the top level */
+static unsigned int gov_burst_levels;
+module_param(gov_burst_levels, uint, 0644);
+MODULE_PARM_DESC(gov_burst_levels, "levels to jump up on burst (0 = top)");
+
+/* C2: a sample whose total_time exceeds gap is clamped to cap (0 = off) */
+static unsigned int gov_idle_gap_us = 300000;
+module_param(gov_idle_gap_us, uint, 0644);
+MODULE_PARM_DESC(gov_idle_gap_us, "idle gap (us) that marks a wake-from-idle sample");
+static unsigned int gov_idle_cap_us = 32000;
+module_param(gov_idle_cap_us, uint, 0644);
+MODULE_PARM_DESC(gov_idle_cap_us, "total_time (us) that idle sample is clamped to, 0=off");
+
+/* C3: after a wake-from-idle sample, forbid down-scaling below the entry level */
+static unsigned int gov_hold_ms = 400;
+module_param(gov_hold_ms, uint, 0644);
+MODULE_PARM_DESC(gov_hold_ms, "hold window (ms) after wake, 0=off");
+
+/* apply the burst rule even if the DT has qcom,disable-busy-time-burst */
+static bool gov_force_burst = true;
+module_param(gov_force_burst, bool, 0644);
+MODULE_PARM_DESC(gov_force_burst, "ignore DT disable-busy-time-burst while gov_fast=1");
+
+/* lowest allowed level index (e.g. 7 = pin the floor at level 7); -1 = no clamp */
+static int gov_floor_level = -1;
+module_param(gov_floor_level, int, 0644);
+MODULE_PARM_DESC(gov_floor_level, "max level index the governor may select, -1=off");
+
+static u64 gov_hold_until_ms;
+static int gov_hold_level;
+static unsigned long gov_streak_busy;
+
 #define TZ_RESET_ID		0x3
 #define TZ_UPDATE_ID		0x4
 #define TZ_INIT_ID		0x6
@@ -373,6 +429,8 @@ static int tz_get_target_freq(struct devfreq *devfreq, unsigned long *freq)
 	int val, level = 0;
 	unsigned int scm_data[4];
 	int context_count = 0;
+	unsigned long add_total;
+	bool burst = false;
 
 	/* keeps stats.private_data == NULL   */
 	result = devfreq_update_stats(devfreq);
@@ -382,7 +440,20 @@ static int tz_get_target_freq(struct devfreq *devfreq, unsigned long *freq)
 	}
 
 	*freq = stats->current_frequency;
-	priv->bin.total_time += stats->total_time;
+	add_total = stats->total_time;
+	if (gov_fast && gov_idle_gap_us && stats->total_time > gov_idle_gap_us) {
+		/* first sample after a long idle: do not let it flood TZ history */
+		int wl = devfreq_get_freq_level(devfreq, stats->current_frequency);
+
+		if (gov_idle_cap_us && add_total > gov_idle_cap_us)
+			add_total = gov_idle_cap_us;
+		if (gov_hold_ms && wl >= 0) {
+			gov_hold_until_ms = ktime_to_ms(ktime_get()) + gov_hold_ms;
+			gov_hold_level = wl;
+		}
+		gov_streak_busy = 0;
+	}
+	priv->bin.total_time += add_total;
 	priv->bin.busy_time += stats->busy_time;
 
 	if (stats->private_data)
@@ -412,9 +483,27 @@ static int tz_get_target_freq(struct devfreq *devfreq, unsigned long *freq)
 	 * If there is an extended block of busy processing,
 	 * increase frequency.  Otherwise run the normal algorithm.
 	 */
-	if (!priv->disable_busy_time_burst &&
-			priv->bin.busy_time > CEILING) {
-		val = -1 * level;
+	if (!priv->disable_busy_time_burst || (gov_fast && gov_force_burst)) {
+		if (!gov_fast) {
+			burst = priv->bin.busy_time > CEILING;
+		} else {
+			unsigned int ceil_us = clamp(gov_ceil_us, 10000U, (unsigned int)CEILING);
+			bool sat = (u64)priv->bin.busy_time * 100 >=
+				(u64)priv->bin.total_time * min(gov_sat_pct, 100U);
+
+			if (sat)
+				gov_streak_busy += priv->bin.busy_time;
+			else
+				gov_streak_busy = 0;
+			burst = (sat && priv->bin.busy_time > ceil_us) ||
+				(gov_streak && gov_streak_busy > ceil_us);
+		}
+	}
+	if (burst) {
+		if (gov_fast && gov_burst_levels)
+			val = -1 * (int)min_t(unsigned int, level, gov_burst_levels);
+		else
+			val = -1 * level;
 	} else {
 
 		scm_data[0] = level;
@@ -427,6 +516,12 @@ static int tz_get_target_freq(struct devfreq *devfreq, unsigned long *freq)
 	priv->bin.total_time = 0;
 	priv->bin.busy_time = 0;
 
+	/* C3: no down-scaling below the wake-entry level inside the hold window */
+	if (gov_fast && gov_hold_ms && val > 0 &&
+	    ktime_to_ms(ktime_get()) < gov_hold_until_ms &&
+	    level + val > gov_hold_level)
+		val = max(0, gov_hold_level - level);
+
 	/*
 	 * If the decision is to move to a different level, make sure the GPU
 	 * frequency changes.
@@ -436,6 +531,8 @@ static int tz_get_target_freq(struct devfreq *devfreq, unsigned long *freq)
 		level = max(level, 0);
 		level = min_t(int, level, devfreq->profile->max_state - 1);
 	}
+	if (gov_floor_level >= 0)
+		level = min(level, gov_floor_level);
 
 	*freq = devfreq->profile->freq_table[level];
 #ifdef CONFIG_MIGT_ENERGY_MODEL
