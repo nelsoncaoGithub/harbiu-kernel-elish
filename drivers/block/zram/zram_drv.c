@@ -1156,22 +1156,12 @@ static void average_size(struct zram *zram, const s64 pages_store)
 
 static void free_pages_life(struct zram_pages_life *pl)
 {
-	if (!pl || !pl->time_nr)
+	if (!pl)
 		return;
 
-	pl->time_nr = 0;
-	if (pl->time_list) {
-		kfree(pl->time_list);
-		pl->time_list = NULL;
-	}
-	if (pl->time_list) {
-		kfree(pl->lifes);
-		pl->lifes = NULL;
-	}
-	if (pl) {
-		kfree(pl);
-		pl = NULL;
-	}
+	kfree(pl->time_list);
+	kfree(pl->lifes);
+	kfree(pl);
 }
 
 static struct zram_pages_life *init_pages_life(void)
@@ -1220,12 +1210,12 @@ static void zram_record_page_life(struct zram *zram, u32 index)
 	if (pl) {
 		for (i = 0; i < pl->time_nr; i++) {
 			if (time <= pl->time_list[i]) {
-				pl->lifes[i]++;
+				atomic_long_inc(&pl->lifes[i]);
 				rcu_read_unlock();
 				return;
 			}
 		}
-		pl->lifes[i]++;
+		atomic_long_inc(&pl->lifes[i]);
 	}
 	rcu_read_unlock();
 
@@ -1672,7 +1662,7 @@ static size_t print_pages_life(struct zram_pages_life *pl, char *buf)
 
 	for (i = 0; i < pl->time_nr + 1; i++)
 		off += scnprintf(buf + off, PAGE_SIZE - off,
-				"%lu\t", pl->lifes[i]);
+				"%ld\t", atomic_long_read(&pl->lifes[i]));
 	buf[off - 1] = '\n';
 
 out:
@@ -1691,10 +1681,11 @@ static ssize_t time_list_show(struct device *dev,
 	if (!init_done(zram))
 		goto out;
 
+	rcu_read_lock();
 	pl = rcu_dereference(zram->pages_life);
-	if (pl) {
+	if (pl)
 		ret = print_time_list(pl, buf);
-	}
+	rcu_read_unlock();
 out:
 	up_read(&zram->init_lock);
 	return ret;
@@ -1705,14 +1696,25 @@ static void clean_pages_life(struct rcu_head *rcu)
 	free_pages_life(pl);
 }
 
+/* caller must hold zram->init_lock for write (or own the device exclusively) */
+static void zram_detach_pages_life(struct zram *zram)
+{
+	struct zram_pages_life *pl;
+
+	pl = rcu_dereference_protected(zram->pages_life, 1);
+	RCU_INIT_POINTER(zram->pages_life, NULL);
+	if (pl)
+		call_rcu(&pl->rcu, clean_pages_life);
+}
+
 static int renew_pages_life(struct zram *zram, unsigned int *time_list, unsigned int time_nr)
 {
-	struct zram_pages_life *pl_old = zram->pages_life;
+	struct zram_pages_life *pl_old = rcu_dereference_protected(
+			zram->pages_life, lockdep_is_held(&zram->init_lock));
 	struct zram_pages_life *pl_new = NULL;
 
-	if (!time_nr || !time_list) {
-		return -ENOMEM;
-	}
+	if (!time_nr || !time_list)
+		return -EINVAL;
 
 	pl_new =  kmalloc(sizeof(struct zram_pages_life), GFP_KERNEL);
 	if (!pl_new) {
@@ -1750,7 +1752,9 @@ static ssize_t time_list_store(struct device *dev,
 	char *arg, *args, *arg_buf;
 	unsigned int time_nr, i;
 
-	args = arg_buf = kstrndup(buf, 32, GFP_KERNEL);
+	args = arg_buf = kstrndup(buf, len, GFP_KERNEL);
+	if (!arg_buf)
+		return -ENOMEM;
 	arg = strsep(&args, " ");
 	if (!arg || kstrtouint(arg, 10, &time_nr))
 		goto free_arg_buf;
@@ -1759,6 +1763,10 @@ static ssize_t time_list_store(struct device *dev,
 		ret = 0;
 		goto free_arg_buf;
 	}
+
+	/* every entry needs at least one input byte: bounds the allocation */
+	if (time_nr > len)
+		goto free_arg_buf;
 
 	time_list = kmalloc_array(time_nr,
 				sizeof(*time_list), GFP_KERNEL);
@@ -1769,18 +1777,19 @@ static ssize_t time_list_store(struct device *dev,
 	for (i = 0; i < time_nr; i++) {
 		/* get time */
 		arg = strsep(&args, " ");
-		if (!arg || kstrtoint(arg, 10, &time))
+		if (!arg || kstrtoint(arg, 10, &time) || time < 0)
 			goto free_time;
 
 		time_list[i] = time;
 	}
 
-	down_read(&zram->init_lock);
-	if (!init_done(zram))
-		goto out;
-	ret = renew_pages_life(zram, time_list, time_nr);
-out:
-	up_read(&zram->init_lock);
+	down_write(&zram->init_lock);
+	if (init_done(zram)) {
+		ret = renew_pages_life(zram, (unsigned int *)time_list, time_nr);
+		if (ret > 0)
+			ret = 0;
+	}
+	up_write(&zram->init_lock);
 free_time:
 	kfree(time_list);
 free_arg_buf:
@@ -1911,10 +1920,6 @@ static bool zram_meta_alloc(struct zram *zram, u64 disksize)
 		return false;
 	}
 
-#ifdef CONFIG_MIUI_ZRAM_MEMORY_TRACKING
-	rcu_assign_pointer(zram->pages_life, init_pages_life());
-#endif
-
 	if (!huge_class_size)
 		huge_class_size = zs_huge_class_size(zram->mem_pool);
 
@@ -1923,6 +1928,11 @@ static bool zram_meta_alloc(struct zram *zram, u64 disksize)
 		zs_destroy_pool(zram->mem_pool);
 		return false;
 	}
+
+#ifdef CONFIG_MIUI_ZRAM_MEMORY_TRACKING
+	/* allocated last so no failure path above can leak it */
+	rcu_assign_pointer(zram->pages_life, init_pages_life());
+#endif
 
 	return true;
 }
@@ -2495,7 +2505,7 @@ static void zram_reset_device(struct zram *zram)
 	part_stat_set_all(&zram->disk->part0, 0);
 
 #ifdef CONFIG_MIUI_ZRAM_MEMORY_TRACKING
-	free_pages_life(zram->pages_life);
+	zram_detach_pages_life(zram);
 #endif
 
 	up_write(&zram->init_lock);
@@ -2551,6 +2561,10 @@ static ssize_t disksize_store(struct device *dev,
 	return len;
 
 out_free_meta:
+#ifdef CONFIG_MIUI_ZRAM_MEMORY_TRACKING
+	/* init_lock held for write; reset path detaches under the lock itself */
+	zram_detach_pages_life(zram);
+#endif
 	zram_meta_free(zram, disksize);
 out_unlock:
 	up_write(&zram->init_lock);

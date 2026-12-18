@@ -136,7 +136,7 @@ struct zram_stats {
 struct zram_pages_life {
 	unsigned int time_nr;
 	int *time_list;
-	unsigned long *lifes;
+	atomic_long_t *lifes;
 	struct rcu_head rcu;
 };
 #endif
