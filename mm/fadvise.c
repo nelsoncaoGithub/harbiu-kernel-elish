@@ -27,7 +27,7 @@
  * deactivate the pages and clear PG_Referenced.
  */
 
-static int generic_fadvise(struct file *file, loff_t offset, loff_t len,
+int generic_fadvise(struct file *file, loff_t offset, loff_t len,
 			   int advice)
 {
 	struct inode *inode;

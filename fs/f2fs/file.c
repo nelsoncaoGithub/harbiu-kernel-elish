@@ -32,6 +32,7 @@
 #include "iostat.h"
 #include <trace/events/f2fs.h>
 #include <uapi/linux/f2fs.h>
+#include <linux/fadvise.h>
 
 static vm_fault_t f2fs_filemap_fault(struct vm_fault *vmf)
 {
@@ -4760,6 +4761,21 @@ long f2fs_compat_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 }
 #endif
 
+static int f2fs_file_fadvise(struct file *filp, loff_t offset, loff_t len,
+			     int advice)
+{
+	int err = generic_fadvise(filp, offset, len, advice);
+
+	/* generic_fadvise() hardcodes ra_pages * 2 for SEQUENTIAL */
+	if (!err && advice == POSIX_FADV_SEQUENTIAL) {
+		struct inode *inode = file_inode(filp);
+
+		filp->f_ra.ra_pages = inode_to_bdi(inode)->ra_pages *
+				F2FS_I_SB(inode)->seq_file_ra_mul;
+	}
+	return err;
+}
+
 const struct file_operations f2fs_file_operations = {
 	.llseek		= f2fs_llseek,
 	.read_iter	= f2fs_file_read_iter,
@@ -4770,6 +4786,7 @@ const struct file_operations f2fs_file_operations = {
 	.flush		= f2fs_file_flush,
 	.fsync		= f2fs_sync_file,
 	.fallocate	= f2fs_fallocate,
+	.fadvise	= f2fs_file_fadvise,
 	.unlocked_ioctl	= f2fs_ioctl,
 #ifdef CONFIG_COMPAT
 	.compat_ioctl	= f2fs_compat_ioctl,

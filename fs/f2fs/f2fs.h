@@ -1844,6 +1844,7 @@ struct f2fs_sb_info {
 
 	int max_fragment_chunk;			/* max chunk size for block fragmentation mode */
 	int max_fragment_hole;			/* max hole size for block fragmentation mode */
+	unsigned int seq_file_ra_mul;		/* multiplier for ra_pages of POSIX_FADV_SEQUENTIAL files */
 
 	/* For atomic write statistics */
 	atomic64_t current_atomic_write;
@@ -3742,6 +3743,8 @@ unsigned int f2fs_usable_blks_in_seg(struct f2fs_sb_info *sbi,
 			unsigned int segno);
 
 #define DEF_FRAGMENT_SIZE	4
+#define DEF_SEQ_FILE_RA_MUL	2	/* same as the old hardcoded value in generic_fadvise() */
+#define MAX_SEQ_FILE_RA_MUL	256
 #define MIN_FRAGMENT_SIZE	1
 #define MAX_FRAGMENT_SIZE	512
 
