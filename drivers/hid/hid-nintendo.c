@@ -772,15 +772,21 @@ static int joycon_read_stick_calibration(struct joycon_ctlr *ctlr, u16 cal_addr,
 	cal_y->max = cal_y->center + y_max_above;
 	cal_y->min = cal_y->center - y_min_below;
 
-	/* check if calibration values are plausible */
+	/*
+	 * Check if calibration values are plausible. Raw stick values are
+	 * 12 bit, so a max above 4095 means the data is bogus: third party
+	 * controllers return a blank (all 0xFF) SPI flash, which would
+	 * otherwise be parsed as center=4095/min=0 and offset every axis.
+	 */
 	if (cal_x->min >= cal_x->center || cal_x->center >= cal_x->max ||
-	    cal_y->min >= cal_y->center || cal_y->center >= cal_y->max)
+	    cal_y->min >= cal_y->center || cal_y->center >= cal_y->max ||
+	    cal_x->max > 4095 || cal_y->max > 4095)
 		ret = -EINVAL;
 
 	return ret;
 }
 
-static const u16 DFLT_STICK_CAL_CEN = 2000;
+static const u16 DFLT_STICK_CAL_CEN = 2048;
 static const u16 DFLT_STICK_CAL_MAX = 3500;
 static const u16 DFLT_STICK_CAL_MIN = 500;
 static void joycon_use_default_calibration(struct hid_device *hdev,
@@ -930,6 +936,22 @@ static int joycon_request_imu_calibration(struct joycon_ctlr *ctlr)
 		}
 		joycon_calc_imu_cal_divisors(ctlr);
 		return ret;
+	}
+
+	/* blank SPI flash (third party controllers): use default calibration */
+	for (i = 0; i < JC_IMU_CAL_DATA_SIZE; i++)
+		if (raw_cal[i] != 0xff)
+			break;
+	if (i == JC_IMU_CAL_DATA_SIZE) {
+		hid_warn(ctlr->hdev, "IMU cal is blank, using defaults\n");
+		for (i = 0; i < 3; i++) {
+			ctlr->accel_cal.offset[i] = DFLT_ACCEL_OFFSET;
+			ctlr->accel_cal.scale[i] = DFLT_ACCEL_SCALE;
+			ctlr->gyro_cal.offset[i] = DFLT_GYRO_OFFSET;
+			ctlr->gyro_cal.scale[i] = DFLT_GYRO_SCALE;
+		}
+		joycon_calc_imu_cal_divisors(ctlr);
+		return 0;
 	}
 
 	/* IMU calibration parsing */
