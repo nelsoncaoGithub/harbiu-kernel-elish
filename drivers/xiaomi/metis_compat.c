@@ -90,7 +90,7 @@ METIS_INT(mi_freq_enable, 0);
 METIS_INT(thermal_break_enable, 0);
 METIS_INT(is_break_enable, 0);
 METIS_INT(suspend_vip_enable, 0);
-METIS_INT(common_persist_vip_task, 0);
+/* common_persist_vip_task / clear_persist_vip_task：见下方"常驻 VIP"一节（module_param_cb） */
 /*
  * 导出给 vip_link（binder/锁 VIP 继承）使用，绑定到同名参数。
  * mi_link_enable、mi_lock_blocked_pid：sheng metis.ko 里是 .bss 的 uint，默认 0【确认】。
@@ -194,10 +194,6 @@ METIS_STR(reset_clus_affinity_uidlist);
  * 这里只是让 /sys/module/metis/parameters/ 下也有同名节点（sheng 的 PowerKeeper 写这里） */
 REBIND_TASK_PARAMS();
 
-/* sheng 里 clear_persist_vip_task 是 0200（只写）；这里只存 */
-static int clear_persist_vip_task;
-module_param(clear_persist_vip_task, int, 0200);
-
 module_param_array(min_cluster_freqs, uint, &min_cluster_nr, 0644);
 MODULE_PARM_DESC(min_cluster_freqs, "per-cluster frame-boost floor in kHz [lit,mid,big]; 0 = metis_boost_pct of max");
 module_param(mi_boost_duration, int, 0644);
@@ -266,6 +262,16 @@ struct mvip {
 	kuid_t uid;			/* 调用者非特权时的目标 uid，用于配额 */
 	bool app;
 };
+
+/*
+ * 常驻 VIP（sheng：surfaceflinger.rc 的 writepid -> common_persist_vip_task，最多 8 个槽）。
+ * 与限时表分开，用独立来源位 XR_VIP_SRC_PERSIST，所以 xr_fbt 的复位和 mvip 的到期/清除
+ * 都不会清掉它。每槽持有一个 task_struct 引用，线程退出后由 mvip_reap 回收（<= 5 s）。
+ * 同样受 mvip_lock 保护："槽里有项 <=> 该线程上 XR_VIP_SRC_PERSIST 位已置"。
+ */
+#define MPERSIST_MAX	8
+static struct task_struct *mpersist_tbl[MPERSIST_MAX];
+static int mpersist_cnt;
 
 static struct mvip mvip_tbl[MVIP_MAX];
 static DEFINE_SPINLOCK(mvip_lock);
@@ -378,7 +384,7 @@ static void mvip_clear(struct task_struct *p)
 /* all=true：清空整张表（总开关关闭用）；否则只回收到期/已退出的项 */
 static void mvip_reap(bool all)
 {
-	struct task_struct *drop[MVIP_MAX];
+	struct task_struct *drop[MVIP_MAX + MPERSIST_MAX];
 	unsigned long now = jiffies;
 	unsigned long next = 0;
 	int n = 0, i;
@@ -401,10 +407,21 @@ static void mvip_reap(bool all)
 			next = e->expire;
 		}
 	}
-	more = mvip_cnt > 0;
+	for (i = 0; i < MPERSIST_MAX; i++) {
+		struct task_struct *t = mpersist_tbl[i];
+
+		if (t && (all || metis_task_gone(t))) {
+			migt_clear_xr_vip(t, XR_VIP_SRC_PERSIST);
+			drop[n++] = t;
+			mpersist_tbl[i] = NULL;
+			mpersist_cnt--;
+			atomic_inc(&c_vip_clr);
+		}
+	}
+	more = mvip_cnt > 0 || mpersist_cnt > 0;
 	if (more && !all) {
 		/* 最迟 MVIP_SCAN_MAX 后再扫一次，回收已退出线程的引用 */
-		if (time_after(next, now + MVIP_SCAN_MAX))
+		if (!next || time_after(next, now + MVIP_SCAN_MAX))
 			next = now + MVIP_SCAN_MAX;
 		mvip_arm_locked(next);
 	}
@@ -623,6 +640,144 @@ static struct task_struct *metis_find_get(pid_t tid)
 	return p;
 }
 
+/* ------------------------------------------------------------------------ */
+/* 常驻 VIP（common_persist_vip_task / clear_persist_vip_task）               */
+/* ------------------------------------------------------------------------ */
+
+/*
+ * 语义取自 sheng metis.ko 的反汇编（报告 147 §3）：写 pid（%d，0 -> -EINVAL），
+ * find_task_by_vpid 只标记**这一个线程**（init 的 writepid 写的是 SF 主线程 tid==tgid，
+ * 不遍历线程组），槽里已有 -> -EEXIST，满 -> -ENOSPC，无此线程 -> -ESRCH；
+ * 读出 = 空格分隔的 pid 列表，空则 "empty"。
+ * 与 sheng 不同的是：槽按 task_struct 而不是 pid 数值去重（pid 重用安全），
+ * 线程退出后槽自动回收（sheng 无此证据）。
+ */
+static int mpersist_set(pid_t pid)
+{
+	struct task_struct *p = metis_find_get(pid);
+	char comm[TASK_COMM_LEN];
+	int i, slot = -1, ret = 0;
+
+	if (!p)
+		return -ESRCH;
+	if ((p->flags & PF_KTHREAD) || metis_task_gone(p)) {
+		ret = -ESRCH;
+		goto out_put;
+	}
+
+	spin_lock(&mvip_lock);
+	/* 总开关在锁内复查，与 mvip_set 同理 */
+	if (!READ_ONCE(metis_compat_enable)) {
+		ret = -EPERM;
+		goto out_unlock;
+	}
+	for (i = 0; i < MPERSIST_MAX; i++) {
+		if (mpersist_tbl[i] == p) {
+			ret = -EEXIST;
+			goto out_unlock;
+		}
+		if (!mpersist_tbl[i] && slot < 0)
+			slot = i;
+	}
+	if (slot < 0) {
+		ret = -ENOSPC;
+		goto out_unlock;
+	}
+	mpersist_tbl[slot] = p;		/* 引用转交给槽 */
+	mpersist_cnt++;
+	get_task_comm(comm, p);		/* 解锁后槽的引用可能被回收，日志用副本 */
+	migt_set_xr_vip(p, XR_VIP_SRC_PERSIST);
+	atomic_inc(&c_vip_set);
+	mvip_arm_locked(jiffies + MVIP_SCAN_MAX);	/* 武装退出回收 */
+out_unlock:
+	spin_unlock(&mvip_lock);
+	if (!ret) {
+		pr_info("persist VIP set: pid=%d comm=%s\n", pid, comm);
+		return 0;
+	}
+out_put:
+	put_task_struct(p);
+	return ret;
+}
+
+static int mpersist_clear(pid_t pid)
+{
+	struct task_struct *drop = NULL;
+	int i;
+
+	spin_lock(&mvip_lock);
+	for (i = 0; i < MPERSIST_MAX; i++) {
+		struct task_struct *t = mpersist_tbl[i];
+
+		if (t && task_pid_nr(t) == pid) {
+			migt_clear_xr_vip(t, XR_VIP_SRC_PERSIST);
+			drop = t;
+			mpersist_tbl[i] = NULL;
+			mpersist_cnt--;
+			atomic_inc(&c_vip_clr);
+			break;
+		}
+	}
+	spin_unlock(&mvip_lock);
+	if (!drop)
+		return -ENOENT;
+	pr_info("persist VIP cleared: pid=%d\n", pid);
+	put_task_struct(drop);
+	return 0;
+}
+
+static int persist_vip_set(const char *val, const struct kernel_param *kp)
+{
+	int pid, ret;
+
+	ret = kstrtoint(val, 10, &pid);
+	if (ret)
+		return ret;
+	if (pid < 1)
+		return -EINVAL;
+	return mpersist_set(pid);
+}
+
+static int persist_vip_get(char *buf, const struct kernel_param *kp)
+{
+	int i, n = 0;
+
+	spin_lock(&mvip_lock);
+	for (i = 0; i < MPERSIST_MAX; i++)
+		if (mpersist_tbl[i] && !metis_task_gone(mpersist_tbl[i]))
+			n += scnprintf(buf + n, PAGE_SIZE - n, "%d ",
+				       task_pid_nr(mpersist_tbl[i]));
+	spin_unlock(&mvip_lock);
+	if (!n)
+		return scnprintf(buf, PAGE_SIZE, "empty\n");
+	buf[n - 1] = '\n';
+	return n;
+}
+
+static const struct kernel_param_ops persist_vip_ops = {
+	.set = persist_vip_set,
+	.get = persist_vip_get,
+};
+module_param_cb(common_persist_vip_task, &persist_vip_ops, NULL, 0644);
+MODULE_PARM_DESC(common_persist_vip_task, "write a pid: mark that thread as resident VIP (max 8, auto-released on exit); read: pid list or 'empty'");
+
+static int persist_vip_clear_set(const char *val, const struct kernel_param *kp)
+{
+	int pid, ret;
+
+	ret = kstrtoint(val, 10, &pid);
+	if (ret)
+		return ret;
+	if (pid < 1)
+		return -EINVAL;
+	return mpersist_clear(pid);
+}
+
+static const struct kernel_param_ops persist_vip_clear_ops = {
+	.set = persist_vip_clear_set,
+};
+module_param_cb(clear_persist_vip_task, &persist_vip_clear_ops, NULL, 0200);
+
 /* 与 xr_fbt 一致：uid 0/1000，或与目标线程同 uid */
 static bool metis_caller_may(struct task_struct *p)
 {
@@ -794,8 +949,8 @@ static int __init metis_compat_init(void)
 	if (ret)
 		goto err_nb;
 	WRITE_ONCE(metis_inited, true);
-	pr_info("loaded: /dev/metis subset (nr0-3,6-9,12,13), compat_enable=%d fboost_enable=%d\n",
-		READ_ONCE(metis_compat_enable), READ_ONCE(mi_fboost_enable));
+	pr_info("loaded: /dev/metis subset (nr0-3,6-9,12,13), compat_enable=%d fboost_enable=%d persist_vip_slots=%d\n",
+		READ_ONCE(metis_compat_enable), READ_ONCE(mi_fboost_enable), MPERSIST_MAX);
 	return 0;
 err_nb:
 	cpufreq_unregister_notifier(&metis_adjust_nb, CPUFREQ_POLICY_NOTIFIER);

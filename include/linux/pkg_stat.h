@@ -55,6 +55,7 @@ enum MIGT_TASK_TYPE {
  */
 #define XR_VIP_SRC_FBT		0x1	/* xr_fbt nr7 schedType=2 */
 #define XR_VIP_SRC_METIS	0x2	/* metis_compat dynamic / UI-Render VIP */
+#define XR_VIP_SRC_PERSIST	0x4	/* metis_compat common_persist_vip_task (SF) */
 #define MASK_STASK	(1 << GAME_SUPER_TASK)
 #define MASK_RTASK	((1 << GAME_QRENDER_TASK) | (1 << GAME_DQRENDER_TASK))
 #define MASK_VTASK	(MASK_STASK | MASK_RTASK | (1 << GAME_VIP_TASK))
