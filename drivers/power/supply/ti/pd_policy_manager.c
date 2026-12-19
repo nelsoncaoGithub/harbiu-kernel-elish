@@ -1309,6 +1309,17 @@ reg[%d-%d-%d-%d-%d],step[%d-%d-%d-%d-%d-%d-%d-%d],pmconfig[%d-%d-%d,%d-%d-%d-%d]
 			pdpm->cp.bat_ocp_fault, pdpm->cp.bus_ocp_fault,
 			pdpm->cp.bat_ovp_fault, pdpm->cp.bus_ovp_fault);
 		return PM_ALGO_RET_OTHER_FAULT; /* go to switch, and try to ramp up*/
+	} else if (pdpm->sw.night_charging) {
+		/*
+		 * Night charging / bypass charging (battery input_suspend)
+		 * must be checked before the cp_sec_enable branches below.
+		 * On dual charge pump boards (cp_sec_enable) those branches
+		 * terminate the else-if chain, which made this exit
+		 * unreachable and left the charge pump running.
+		 */
+		pr_info("night charging enabled[%d]\n",
+			pdpm->sw.night_charging);
+		return PM_ALGO_RET_NIGHT_CHARGING;
 	} else if (pm_config.cp_sec_enable && pdpm->no_need_en_slave_bq &&
 		   pdpm->cp.charge_enabled &&
 		   pdpm->cp.ibus_curr < CRITICAL_LOW_IBUS_THR) {
@@ -1322,10 +1333,6 @@ reg[%d-%d-%d-%d-%d],step[%d-%d-%d-%d-%d-%d-%d-%d],pmconfig[%d-%d-%d,%d-%d-%d-%d]
 		return PM_ALGO_RET_UNSUPPORT_PPSTA;
 	} else if (pm_config.cp_sec_enable) {
 		pdpm->master_ibus_below_critical_low_count = 0;
-	} else if (pdpm->sw.night_charging) {
-		pr_info("night charging enabled[%d]\n",
-			pdpm->sw.night_charging);
-		return PM_ALGO_RET_NIGHT_CHARGING;
 	}
 
 	/* charge pump taper charge */
