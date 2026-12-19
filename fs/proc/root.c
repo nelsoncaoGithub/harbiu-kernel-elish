@@ -266,5 +266,9 @@ int pid_ns_prepare_proc(struct pid_namespace *ns)
 
 void pid_ns_release_proc(struct pid_namespace *ns)
 {
-	kern_unmount(ns->proc_mnt);
+	struct vfsmount *mnt = ns->proc_mnt;
+
+	/* clear before unmount so a repeated call cannot double-put */
+	ns->proc_mnt = NULL;
+	kern_unmount(mnt);
 }
