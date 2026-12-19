@@ -141,7 +141,7 @@ $(obj)/config_data.gz: arch/arm64/configs/cas_stock-defconfig FORCE
 else ifeq ($(CONFIG_MACH_XIAOMI_CMI),y)
 $(obj)/config_data.gz: arch/arm64/configs/cmi_stock-defconfig FORCE
 else ifeq ($(CONFIG_MACH_XIAOMI_ELISH),y)
-$(obj)/config_data.gz: arch/arm64/configs/elish_stock-defconfig FORCE
+$(obj)/config_data.gz: $(KCONFIG_CONFIG) FORCE
 else ifeq ($(CONFIG_MACH_XIAOMI_ENUMA),y)
 $(obj)/config_data.gz: arch/arm64/configs/enuma_stock-defconfig FORCE
 else ifeq ($(CONFIG_MACH_XIAOMI_LMI),y)
