@@ -1258,13 +1258,20 @@ EXPORT_SYMBOL_GPL(__get_task_comm);
 void __set_task_comm(struct task_struct *tsk, const char *buf, bool exec)
 {
 #ifdef CONFIG_PERF_HUMANTASK
-	struct task_struct *parent = find_task_by_vpid(tsk->tgid);
+	struct task_struct *parent;
 	char *tmpbuf = kmalloc(128, GFP_KERNEL);
 #endif
 	task_lock(tsk);
 
 #ifdef CONFIG_PERF_HUMANTASK
-	if (!strcmp(parent->comm, "system_server")) {
+	/*
+	 * tsk->tgid is a pid in the initial pid namespace while
+	 * find_task_by_vpid() resolves against the active namespace.  In a
+	 * child pid namespace the lookup returns NULL; use the thread-group
+	 * leader directly instead.
+	 */
+	parent = tsk->group_leader;
+	if (parent && !strcmp(parent->comm, "system_server")) {
 		if (!strcmp(buf, "InputDispatcher") ||
 		    !strcmp(buf, "InputReader")) {
 			tsk->human_task = MAX_LEVER + 1;
