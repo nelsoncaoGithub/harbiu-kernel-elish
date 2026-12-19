@@ -999,6 +999,7 @@ struct smb_charger {
 	int			night_chg_flag;
 	bool			bypass_active;
 	struct mutex		bypass_lock;
+	unsigned long		bypass_cp_grace_until;
 	u8			apsd_stats;
 	bool			has_dp;
 };

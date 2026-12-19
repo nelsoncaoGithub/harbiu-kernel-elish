@@ -3201,6 +3201,38 @@ int smblib_set_prop_input_suspend(struct smb_charger *chg,
 #define BYPASS_MIN_ICL_UA		2000000
 #define BYPASS_WORK_PERIOD_MS		5000
 
+#define BYPASS_CP_GRACE_MS		15000
+
+/*
+ * True if either bq2597x charge pump is charging. While the charge pump
+ * (pd_policy_manager FC2) charges, pdpm parks the main charger through
+ * MAIN_CHG_SUSPEND_VOTER (battery_charging_enabled=0), so that vote is not
+ * a user request to stop charging.
+ */
+static bool smblib_bypass_cp_active(struct smb_charger *chg)
+{
+	static const char * const names[] = {
+		"bq2597x-master", "bq2597x-slave",
+	};
+	union power_supply_propval pval = {0, };
+	struct power_supply *psy;
+	bool active = false;
+	int i, rc;
+
+	for (i = 0; i < ARRAY_SIZE(names) && !active; i++) {
+		psy = power_supply_get_by_name(names[i]);
+		if (!psy)
+			continue;
+		rc = power_supply_get_property(psy,
+				POWER_SUPPLY_PROP_CHARGING_ENABLED, &pval);
+		if (!rc && pval.intval)
+			active = true;
+		power_supply_put(psy);
+	}
+
+	return active;
+}
+
 /* caller must hold chg->bypass_lock */
 static void smblib_bypass_exit_locked(struct smb_charger *chg,
 		const char *reason)
@@ -3210,6 +3242,7 @@ static void smblib_bypass_exit_locked(struct smb_charger *chg,
 
 	chg->bypass_active = false;
 	cancel_delayed_work(&chg->bypass_work);
+	chg->bypass_cp_grace_until = 0;
 	vote(chg->fcc_votable, BYPASS_VOTER, false, 0);
 	vote(chg->chg_disable_votable, BYPASS_VOTER, false, 0);
 	pr_info("bypass: exit, reason: %s\n", reason);
@@ -3233,10 +3266,28 @@ static const char *smblib_bypass_check(struct smb_charger *chg, bool enter)
 	if (rc < 0 || !pval.intval)
 		return "usb not present";
 
-	if (get_client_vote(chg->usb_icl_votable, USER_VOTER) == 0
-			|| get_client_vote(chg->usb_icl_votable,
-					MAIN_CHG_SUSPEND_VOTER) == 0)
+	if (get_client_vote(chg->usb_icl_votable, USER_VOTER) == 0)
 		return "usb input suspended";
+
+	if (get_client_vote(chg->usb_icl_votable,
+					MAIN_CHG_SUSPEND_VOTER) == 0) {
+		/*
+		 * The main charger is parked either by the user
+		 * (battery_charging_enabled=0, a real stop) or by pdpm while
+		 * the charge pump charges. In the latter case bypass charging
+		 * is allowed: pdpm leaves the charge pump once it sees
+		 * battery input_suspend and then re-enables the main charger.
+		 * Also tolerate it for a short grace period after entering
+		 * with the charge pump active, until pdpm has torn it down.
+		 */
+		if (smblib_bypass_cp_active(chg))
+			;
+		else if (!enter && chg->bypass_active &&
+			 time_before(jiffies, chg->bypass_cp_grace_until))
+			;
+		else
+			return "usb input suspended";
+	}
 
 	rc = smblib_get_prop_batt_capacity(chg, &pval);
 	if (rc < 0)
@@ -3281,11 +3332,21 @@ static void smblib_bypass_work(struct work_struct *work)
 		goto out;
 
 	reason = smblib_bypass_check(chg, false);
-	if (reason)
+	if (reason) {
 		smblib_bypass_exit_locked(chg, reason);
-	else
+	} else {
+		if (chg->bypass_cp_grace_until &&
+		    time_after(jiffies, chg->bypass_cp_grace_until)) {
+			chg->bypass_cp_grace_until = 0;
+			if (smblib_bypass_cp_active(chg))
+				pr_info("bypass: cp still active %d ms after enter\n",
+					BYPASS_CP_GRACE_MS);
+			else
+				pr_info("bypass: cp stopped, main charger path active\n");
+		}
 		schedule_delayed_work(&chg->bypass_work,
 				msecs_to_jiffies(BYPASS_WORK_PERIOD_MS));
+	}
 out:
 	mutex_unlock(&chg->bypass_lock);
 }
@@ -3330,6 +3391,14 @@ int smblib_set_prop_bypass_charging(struct smb_charger *chg,
 		goto fail;
 
 	chg->bypass_active = true;
+	chg->bypass_cp_grace_until = 0;
+	if (smblib_bypass_cp_active(chg)) {
+		chg->bypass_cp_grace_until = jiffies +
+			msecs_to_jiffies(BYPASS_CP_GRACE_MS);
+		pr_info("bypass: enter while cp active, main chg suspend=%d, waiting for pdpm to leave cp\n",
+			get_client_vote(chg->usb_icl_votable,
+					MAIN_CHG_SUSPEND_VOTER) == 0);
+	}
 	schedule_delayed_work(&chg->bypass_work,
 			msecs_to_jiffies(BYPASS_WORK_PERIOD_MS));
 	pr_info("bypass: enter, fcc=0 chg_disable=1\n");
