@@ -59,6 +59,9 @@
 #include <linux/coldstart.h>
 #include <linux/vip_link.h>
 #include <linux/vip_sched.h>
+#include <linux/binfmts.h>
+#include <linux/string.h>
+#include <trace/events/sched.h>
 
 /* ------------------------------------------------------------------------ */
 /* 模块参数（名字与 sheng metis.ko 一致，报告 44 §2.1）                       */
@@ -778,6 +781,35 @@ static const struct kernel_param_ops persist_vip_clear_ops = {
 };
 module_param_cb(clear_persist_vip_task, &persist_vip_clear_ops, NULL, 0200);
 
+/*
+ * surfaceflinger 自动登记常驻 VIP（取代用户态守护进程写 common_persist_vip_task）。
+ *
+ * 挂在 sched_process_exec tracepoint：exec 成功后 current 已是新映像，
+ * 判据 = bprm->filename 为 /system/bin/surfaceflinger 且 euid==system(1000)，
+ * 避免误伤同名的其他进程。之后走与写 pid 完全相同的 mpersist_set()：
+ *   - 槽管理/回收不变；SF 重启 = 新 exec = 新 task，旧线程由 mvip_reap 在 <=5 s 内回收；
+ *   - init 的 writepid 若已登记同一 task，这里得到 -EEXIST，属良性，静默忽略；
+ *   - 探针在 exec 路径、禁抢占上下文，mpersist_set 只用自旋锁、不睡眠，满足要求。
+ * 禁用：echo 0 > /sys/module/metis/parameters/auto_sf_vip（只影响之后的 exec）。
+ */
+static int auto_sf_vip = 1;
+module_param(auto_sf_vip, int, 0644);
+MODULE_PARM_DESC(auto_sf_vip, "1: register /system/bin/surfaceflinger (euid system) as resident VIP at exec (default 1)");
+
+static void metis_sf_exec_probe(void *data, struct task_struct *p,
+				pid_t old_pid, struct linux_binprm *bprm)
+{
+	int ret;
+
+	if (!READ_ONCE(auto_sf_vip) || !bprm || !bprm->filename ||
+	    strcmp(bprm->filename, "/system/bin/surfaceflinger") ||
+	    !uid_eq(current_euid(), KUIDT_INIT(1000)))
+		return;
+	ret = mpersist_set(task_pid_vnr(current));
+	if (ret && ret != -EEXIST)
+		pr_warn("auto sf VIP: mpersist_set failed: %d\n", ret);
+}
+
 /* 与 xr_fbt 一致：uid 0/1000，或与目标线程同 uid */
 static bool metis_caller_may(struct task_struct *p)
 {
@@ -948,6 +980,9 @@ static int __init metis_compat_init(void)
 	ret = misc_register(&metis_misc);
 	if (ret)
 		goto err_nb;
+	ret = register_trace_sched_process_exec(metis_sf_exec_probe, NULL);
+	if (ret)
+		pr_warn("sched_process_exec probe not registered: %d (auto_sf_vip inactive)\n", ret);
 	WRITE_ONCE(metis_inited, true);
 	pr_info("loaded: /dev/metis subset (nr0-3,6-9,12,13), compat_enable=%d fboost_enable=%d persist_vip_slots=%d\n",
 		READ_ONCE(metis_compat_enable), READ_ONCE(mi_fboost_enable), MPERSIST_MAX);
@@ -962,6 +997,8 @@ err_wq:
 static void __exit metis_compat_exit(void)
 {
 	WRITE_ONCE(metis_inited, false);
+	unregister_trace_sched_process_exec(metis_sf_exec_probe, NULL);
+	tracepoint_synchronize_unregister();
 	misc_deregister(&metis_misc);
 	cancel_delayed_work_sync(&boost_off_work);
 	boost_stop();
