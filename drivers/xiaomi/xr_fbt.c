@@ -101,7 +101,7 @@ struct xr_qos_req {
 /* ------------------------------------------------------------------------ */
 
 /*
- * qos_rt：总开关，默认 0。
+ * qos_rt：总开关，默认 1（官方 QoS 开启；写 0 回到只存储）。
  *   0：nr7 只校验并存储 qos_mask，返回 0，不改任何调度属性。
  *      对应官方 xr_qs 的 sched_enable==0（xr_qi 照常存储，xr_qs 不做事）。
  *   1：按 §5 的规则对 level 6..10 + RT 的线程设置 SCHED_RR rt_priority 1
@@ -114,7 +114,7 @@ struct xr_qos_req {
  * 超限的请求只存储、不改调度、返回 0（与 qos_rt=0 一样静默，避免 libxqos
  * 刷日志）。调小上限不会撤销已有的 RT，只影响之后的请求。
  */
-static int qos_rt;
+static int qos_rt = 1;	/* official QoS feature on; 0 = store only */
 /*
  * qos_vip：VIP 开关，默认 1（报告 44 §2.12.1）。
  *   1：nr7 level 6..10 + schedType=2（VIP）时给线程置 migt 的 xr_vip 字段(XR_VIP_SRC_FBT)，
@@ -640,7 +640,7 @@ static const struct kernel_param_ops xr_qos_rt_ops = {
 	.get = param_get_int,
 };
 module_param_cb(qos_rt, &xr_qos_rt_ops, &qos_rt, 0644);
-MODULE_PARM_DESC(qos_rt, "1: apply SCHED_RR prio 1 for nr7 level 6..10 + RT; 0: store only (default 0)");
+MODULE_PARM_DESC(qos_rt, "1: apply SCHED_RR prio 1 for nr7 level 6..10 + RT; 0: store only (default 1)");
 
 static int xr_qos_vip_set(const char *val, const struct kernel_param *kp)
 {
