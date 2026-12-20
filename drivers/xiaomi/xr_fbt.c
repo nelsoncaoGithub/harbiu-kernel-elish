@@ -1098,7 +1098,7 @@ out_put:
  *  残余限制：HAL 恰好把值写成与我们相同的数时，清除会把它还原；HAL 在我们
  *  持有期间写入更低的值会让我们的抬升被覆盖（引擎的下一帧会重新发 SET_MIN）。
  *
- * 开关 nr12_enable 默认 1；0 时 nr12 回到官方行为（-ERANGE，计入 cnt_erange），
+ * 开关 nr12_enable 默认 0（官方行为）；1 时启用私有 nr12，0 时 nr12 回到官方行为（-ERANGE，计入 cnt_erange），
  * 并立即清除已有的抬升，方便 A/B 对照。
  */
 struct xr_nr12_req {
@@ -1119,7 +1119,7 @@ struct xr_nr12_req {
 #define XR_NR12_PER_FILE	8	/* 单个 fd 的条目上限 */
 #define XR_NR12_GC_PERIOD	(HZ / 4)
 
-static int nr12_enable = 1;
+static int nr12_enable;	/* 0: official -ERANGE behaviour; write 1 to enable the desktop-private nr12 */
 static int nr12_min_util = 256;	/* val=7 时抬到的 uclamp.min，读取时夹到 [0, 512] */
 static int nr12_hold_ms = 1000;	/* 单次抬升的最长持续时间，0 = 不限 */
 
@@ -1372,7 +1372,7 @@ static const struct kernel_param_ops xr_nr12_enable_ops = {
 	.get = param_get_int,
 };
 module_param_cb(nr12_enable, &xr_nr12_enable_ops, &nr12_enable, 0644);
-MODULE_PARM_DESC(nr12_enable, "1: private nr12 (desktop UclampCpuBoost) enabled; 0: -ERANGE like official (default 1)");
+MODULE_PARM_DESC(nr12_enable, "1: private nr12 (desktop UclampCpuBoost) enabled; 0: -ERANGE like official (default 0)");
 module_param(nr12_min_util, int, 0644);
 MODULE_PARM_DESC(nr12_min_util, "uclamp.min applied on SET_MIN(7), clamped to 0..512 (default 256)");
 module_param(nr12_hold_ms, int, 0644);
