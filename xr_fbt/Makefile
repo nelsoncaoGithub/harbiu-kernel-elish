@@ -1,4 +1,4 @@
-# Out-of-tree kbuild for xr_fbt.ko (4.19.325 harbiu, arm64)
+# Out-of-tree kbuild for xr_fbt.ko (4.19.325 elish, arm64)
 #
 # The running kernel is built with ZyC clang 16.0.6 (CONFIG_CC_IS_CLANG=y,
 # CONFIG_CLANG_VERSION=160006). Build the module with that same clang.
@@ -23,7 +23,7 @@
 #
 # Then check:
 #   modinfo -F vermagic xr_fbt.ko
-#   == 4.19.325-cip136-st20-harbiu.1.1.0-rc.1-20261130 SMP preempt mod_unload modversions aarch64
+#   == 4.19.325-cip136-st20-elish SMP preempt mod_unload modversions aarch64
 #
 # Do NOT build against a tree whose .config / Module.symvers / generated
 # headers differ from the running kernel (see README "Build").

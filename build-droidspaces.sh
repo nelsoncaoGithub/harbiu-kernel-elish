@@ -1,15 +1,18 @@
 #!/usr/bin/env bash
 # Build elish kernel with droidspaces-required kernel features.
-# Base config: arch/arm64/configs/harbiu_1126_defconfig (the #10 baseline).
+# Base config: arch/arm64/configs/elish_baseline_defconfig (the #10 baseline).
 set -euo pipefail
 
 export PATH="$HOME/zyc-clang/bin:$PATH"
 export CCACHE_DIR="${CCACHE_DIR:-$HOME/.cache/ccache_droidspaces}"
 export CCACHE_COMPILERCHECK=content
 export CCACHE_SLOPPINESS=time_macros,include_file_mtime,include_file_ctime
-# HARBIU.md build recipe: empty LOCALVERSION makes setlocalversion skip the
+# BUILD.md build recipe: empty LOCALVERSION makes setlocalversion skip the
 # '+' suffix. The annotated tag below is a second layer of protection.
 export LOCALVERSION=
+# Build user/host shown in /proc/version and Settings > About > Kernel version.
+export KBUILD_BUILD_USER=build
+export KBUILD_BUILD_HOST=kernel
 
 JOBS="${JOBS:-$(nproc)}"
 KEEP_DEBUG_INFO="${KEEP_DEBUG_INFO:-0}"
@@ -37,7 +40,7 @@ done
 # The CI checkout has no tags; scripts/setlocalversion appends '+' when HEAD
 # is not at an annotated tag. Commit the tracked patch (not build.log/out) and
 # create an annotated tag at HEAD so the release string stays exactly
-# 4.19.325-cip136-st20-harbiu.1.1.0-rc.1-20261130.
+# 4.19.325-cip136-st20-elish.
 if [ -d .git ]; then
     git config user.email "ci@localhost"
     git config user.name "ci"

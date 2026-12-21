@@ -58,7 +58,7 @@ jobs:
         run: |
           REL="$(cat out/include/config/kernel.release)"
           echo "kernel.release=$REL"
-          test "$REL" = "4.19.325-cip136-st20-harbiu.1.1.0-rc.1-20261130"
+          test "$REL" = "4.19.325-cip136-st20-elish"
 
       - name: Verify xr_fbt is built in
         shell: bash

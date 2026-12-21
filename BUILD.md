@@ -1,7 +1,7 @@
-# Harbiu for elish
+# Kernel build notes for elish
 
 This tree contains the source for the Xiaomi Pad 5 Pro 11-inch Wi-Fi
-(elish) kernel build `4.19.325-cip136-st20-harbiu.1.1.0-rc.1-20261130`.
+(elish) kernel build `4.19.325-cip136-st20-elish`.
 This release candidate was tested on the `OS4.0.6.10.XLZCNXM` v47-r6
 slim build. It inherits the `/proc/mv` and SoundTrigger LSM changes from
 #10. The earlier #10 build was tested on the NODE54 HyperOS
@@ -17,19 +17,19 @@ and [Android 17 Aptusitu](https://github.com/Kamilek655/android_kernel_xiaomi_sm
 
 Use ZyC Clang/LLD 16.0.6 (LLVM commit `7cbf1a2591520c2491aa35339f227775f4d3adf6`)
 and put its tools and the AArch64 and ARM cross toolchains on `PATH`.
-The checked-in `harbiu_1126_defconfig` is the saved #10 build
+The checked-in `elish_baseline_defconfig` is the saved #10 build
 configuration. RC.1 uses the same options with its own local version
 suffix. In the MIUI elish build, the kernel embeds the stock elish
 configuration for IKCONFIG via `kernel/Makefile`.
 From the source root, run with Bash.
 
 ```bash
-out="$PWD/out-harbiu"
+out="$PWD/out-elish"
 mkdir -p "$out"
-sed 's/^CONFIG_LOCALVERSION="-harbiu-1126"$/CONFIG_LOCALVERSION="-harbiu.1.1.0-rc.1-20261130"/' \
-  arch/arm64/configs/harbiu_1126_defconfig > "$out/.config"
+sed 's/^CONFIG_LOCALVERSION="-elish-baseline"$/CONFIG_LOCALVERSION="-elish"/' \
+  arch/arm64/configs/elish_baseline_defconfig > "$out/.config"
 export LOCALVERSION=
-export KBUILD_BUILD_USER=harbiu KBUILD_BUILD_HOST=elish
+export KBUILD_BUILD_USER=build KBUILD_BUILD_HOST=kernel
 args=(
   ARCH=arm64 SUBARCH=arm64 "O=$out" CC=clang HOSTCC=clang
   CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu-

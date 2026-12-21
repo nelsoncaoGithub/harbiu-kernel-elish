@@ -2,7 +2,7 @@
 /*
  * xr_fbt v2 - /dev/xr_fbt QoS 接口（官方 xr_qi qi_set_qos 一族）的 4.19 适配实现
  *
- * 目标内核：Linux 4.19.325 Harbiu（elish），arm64，SMP，PREEMPT，WALT，
+ * 目标内核：Linux 4.19.325（elish），arm64，SMP，PREEMPT，WALT，
  *           UCLAMP_TASK=y（sheng-k 系列已移植），无 vendor hooks。built-in 驱动（不是模块）。
  *
  * 规格来源（冲突时以报告为准）：

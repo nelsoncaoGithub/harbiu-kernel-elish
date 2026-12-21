@@ -65,7 +65,7 @@ struct xr_fbt_req { u32 op; u32 tid; u32 val; u32 pad; u64 out; };
 - **rmmod 前提**：引擎的 fd 永不 close，只要桌面进程还开着 /dev/xr_fbt，模块引用计数非 0，`rmmod` 会失败，返回 **-EWOULDBLOCK（即 EAGAIN，"Resource temporarily unavailable"）**，不是 -EBUSY（kernel/module.c:965-968 `try_stop_module`；-EBUSY 只在模块状态不是 LIVE 等情况下出现，:1027-1031）；运行内核 `CONFIG_MODULE_FORCE_UNLOAD` 未开（running_config.txt:732 `# CONFIG_MODULE_FORCE_UNLOAD is not set`），`rmmod -f` 也不行。卸载前必须先杀/重启桌面进程（和任何打开该节点的进程）。这也是安全保证：在途 ioctl 与 exit 不会并发。
 - 已知小窗口：参数写入不触发 kick（刻意，避免 rmmod 与 sysfs 写竞争）。`act_freq` 写 0 后，已抬的频率在下一次 1→0 边沿（经 hold_ms）或 worker 下一次运行（最迟约 `max_ms`，只要还有槽）时撤销；`act_sched` 写 0 后，已写的 boost 最迟在 `boost_ms` 内由内核惰性过期，或由 worker 按 `boost_exp_ns` 清除，或在该线程下次 SET_MIN(0) 时清除。
 
-## 5. 静态审查：用到的内核符号（4.19.325 源码，路径相对 `D:\kernel\harbiu-kernel-elish-android17\harbiu-kernel-elish-android17`）
+## 5. 静态审查：用到的内核符号（4.19.325 源码，路径相对内核源码根目录）
 
 下表前一部分是代码直接调用的，后一部分来自 `nm -u xr_fbt.o`（gcc 11 交叉编出的目标文件，含编译器/内联展开引入的符号）。**以 CI 用 clang 编出后的 `nm -u` / modpost 输出为准重新核对**。
 
@@ -117,7 +117,7 @@ task_struct 字段：`int boost; u64 boost_period; u64 boost_expires;` 在 inclu
 前提：
 1. 内核源码与运行内核**同一提交、同一 .config**（`/proc/config.gz` 导出，即 `D:\sched-adapt\running_config.txt`）。
 2. 使用同一次构建产出的 `Module.symvers` 与 generated 头（`modules_prepare` 之后）。没有它，MODVERSIONS 下 insmod 会报 "disagrees about version of symbol"/"Unknown symbol"。
-3. vermagic 必须**逐字**是 `4.19.325-cip136-st20-harbiu.1.1.0-rc.1-20261130 SMP preempt mod_unload modversions aarch64`。scripts/setlocalversion 在非 git 树或脏树、且 `LOCALVERSION` 未设置时会在末尾追加 `+`（早先 WSL 非 git 环境的产物就是 `...20261130+ SMP ...`）。**CI 构建必须使用干净的 git 检出，或固定 `LOCALVERSION=`（命令行显式置空）**，并在产物上运行 `modinfo -F vermagic xr_fbt.ko` 与上面的字符串比对，不一致不得上机。
+3. vermagic 必须**逐字**是 `4.19.325-cip136-st20-elish SMP preempt mod_unload modversions aarch64`。scripts/setlocalversion 在非 git 树或脏树、且 `LOCALVERSION` 未设置时会在末尾追加 `+`（早先 WSL 非 git 环境的产物就是 `...20261130+ SMP ...`）。**CI 构建必须使用干净的 git 检出，或固定 `LOCALVERSION=`（命令行显式置空）**，并在产物上运行 `modinfo -F vermagic xr_fbt.ko` 与上面的字符串比对，不一致不得上机。
 4. 工具链：运行内核由 **ZyC clang 16.0.6** 构建（`CONFIG_CC_IS_CLANG=y`、`CONFIG_CLANG_VERSION=160006`），模块必须用同一版本 clang 构建。**不要用 gcc 构建上机产物**：用 gcc 处理 `CC_IS_CLANG` 的 .config 时 syncconfig 会改写配置，生成的头文件与运行内核不一致。本机的 aarch64-linux-gnu-gcc 最多用于语法检查，其产物不得上机。运行配置无 LTO/CFI/ShadowCallStack（`CONFIG_LTO_NONE=y`，`# CONFIG_LTO_CLANG is not set`、`# CONFIG_SHADOW_CALL_STACK is not set`）。
 5. 必须带 `CROSS_COMPILE`/`CLANG_TRIPLE`：该 4.19 树的顶层 Makefile 只在 `CROSS_COMPILE` 非空时才给 clang 加 `--target=...`（Makefile:761-764）；`LLVM=1` 只替换 CC/LD/AR 等（Makefile:384-393），不推导目标三元组。缺了它 clang 会按宿主 x86_64 编译，构建失败。
 
@@ -131,7 +131,7 @@ make KDIR=<kernel build dir> ARCH=arm64 LLVM=1 \
      CROSS_COMPILE=aarch64-linux-gnu- CLANG_TRIPLE=aarch64-linux-gnu- LOCALVERSION=
 # 比对：
 modinfo -F vermagic xr_fbt.ko
-# 期望：4.19.325-cip136-st20-harbiu.1.1.0-rc.1-20261130 SMP preempt mod_unload modversions aarch64
+# 期望：4.19.325-cip136-st20-elish SMP preempt mod_unload modversions aarch64
 ```
 产物 `xr_fbt.ko`。构建后 `llvm-nm -u xr_fbt.ko`（或 `aarch64-linux-gnu-nm -u`）与第 5 节核对，确认没有表外的未定义符号。
 

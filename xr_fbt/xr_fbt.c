@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * xr_fbt - out-of-tree /dev/xr_fbt for 4.19 (harbiu) kernels.
+ * xr_fbt - out-of-tree /dev/xr_fbt for 4.19 (elish) kernels.
  *
  * Protocol: see README.md (ioctl 0x4018780C, struct xr_fbt_req, 24 bytes).
  *
