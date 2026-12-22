@@ -16,6 +16,7 @@
 #include <linux/sched/cpufreq.h>
 #include <trace/events/power.h>
 #include <linux/sched/sysctl.h>
+#include <linux/moduleparam.h>
 
 struct sugov_tunables {
 	struct gov_attr_set	attr_set;
@@ -249,6 +250,19 @@ static void sugov_calc_avg_cap(struct sugov_policy *sg_policy, u64 curr_ws,
 
 	if (use_pelt())
 		return;
+
+	/*
+	 * No window start: the WALT inputs are switched off (walt_util=0) or
+	 * WALT has not started yet. Drop the history, so that avg_cap reads 0
+	 * and the BUG_ON() below cannot see time going backwards.
+	 */
+	if (!curr_ws) {
+		sg_policy->last_ws = 0;
+		sg_policy->avg_cap = 0;
+		sg_policy->curr_cycles = 0;
+		sg_policy->last_cyc_update_time = 0;
+		return;
+	}
 
 	BUG_ON(curr_ws < last_ws);
 	if (curr_ws <= last_ws)
@@ -508,6 +522,34 @@ unsigned long schedutil_cpu_util(int cpu, unsigned long util_cfs,
 }
 
 #ifdef CONFIG_SCHED_WALT
+#ifndef CONFIG_SCHED_TUNE
+/*
+ * Without SCHED_TUNE (it depends on !UCLAMP_TASK) stune_util() is only a stub
+ * returning the CFS PELT util, and walt_load is never filled in. Read the WALT
+ * signals directly instead. Writing 0 to
+ * /sys/module/cpufreq_schedutil/parameters/walt_util restores the stub
+ * behaviour; this exists for A/B comparison within one boot.
+ */
+static bool walt_util = true;
+module_param(walt_util, bool, 0644);
+
+/* Called with the runqueue lock of sg_cpu->cpu held. */
+static unsigned long sugov_walt_util(struct sugov_cpu *sg_cpu)
+{
+	struct rq *rq = cpu_rq(sg_cpu->cpu);
+
+	if (READ_ONCE(walt_util))
+		return cpu_util_freq_walt(sg_cpu->cpu, &sg_cpu->walt_load);
+
+	/* leave nothing behind for sugov_walt_adjust() and do_pl_notif() */
+	memset(&sg_cpu->walt_load, 0, sizeof(sg_cpu->walt_load));
+	rq->old_busy_time = 0;
+	rq->old_estimated_time = 0;
+
+	return cpu_util_cfs(rq);
+}
+#endif /* !CONFIG_SCHED_TUNE */
+
 static unsigned long sugov_get_util(struct sugov_cpu *sg_cpu)
 {
 	struct rq *rq = cpu_rq(sg_cpu->cpu);
@@ -516,7 +558,11 @@ static unsigned long sugov_get_util(struct sugov_cpu *sg_cpu)
 	sg_cpu->max = max;
 	sg_cpu->bw_dl = cpu_bw_dl(rq);
 
+#ifdef CONFIG_SCHED_TUNE
 	return stune_util(sg_cpu->cpu, 0, &sg_cpu->walt_load);
+#else
+	return sugov_walt_util(sg_cpu);
+#endif
 }
 #else
 static unsigned long sugov_get_util(struct sugov_cpu *sg_cpu)
