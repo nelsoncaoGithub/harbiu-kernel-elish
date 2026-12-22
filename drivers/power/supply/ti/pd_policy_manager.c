@@ -139,7 +139,7 @@ static int usbpd_get_effective_fcc_val(struct usbpd_pm *pdpm)
 
 	effective_fcc_val = get_effective_result(pdpm->fcc_votable);
 	effective_fcc_val = effective_fcc_val / 1000;
-	pr_info("effective_fcc_val: %d\n", effective_fcc_val);
+	pr_debug("effective_fcc_val: %d\n", effective_fcc_val);
 	return effective_fcc_val;
 }
 
@@ -241,7 +241,7 @@ static int pd_get_batt_current_thermal_level(struct usbpd_pm *pdpm, int *level)
 		return rc;
 	}
 
-	pr_info("pval.intval: %d\n", pval.intval);
+	pr_debug("pval.intval: %d\n", pval.intval);
 
 	*level = pval.intval;
 	return rc;
@@ -266,7 +266,7 @@ static int pd_get_batt_capacity(struct usbpd_pm *pdpm, int *capacity)
 		return rc;
 	}
 
-	pr_info("pval.intval: %d\n", pval.intval);
+	pr_debug("pval.intval: %d\n", pval.intval);
 	*capacity = pval.intval;
 	return rc;
 }
@@ -330,7 +330,7 @@ static bool pd_disable_cp_by_jeita_status(struct usbpd_pm *pdpm)
 	if (!rc)
 		bq_input_suspend = !!pval.intval;
 
-	pr_info("bq_input_suspend: %d\n", bq_input_suspend);
+	pr_debug("bq_input_suspend: %d\n", bq_input_suspend);
 
 	/* is input suspend is set true, do not allow bq quick charging */
 	if (bq_input_suspend)
@@ -347,7 +347,7 @@ static bool pd_disable_cp_by_jeita_status(struct usbpd_pm *pdpm)
 	}
 	pdpm->cp.bms_batt_temp = pval.intval;
 	batt_temp = pval.intval;
-	pr_info("batt_temp: %d\n", batt_temp);
+	pr_debug("batt_temp: %d\n", batt_temp);
 
 	if (batt_temp >= pdpm->battery_warm_th && !pdpm->jeita_triggered) {
 		pdpm->jeita_triggered = true;
@@ -385,7 +385,7 @@ static bool pd_get_bms_digest_verified(struct usbpd_pm *pdpm)
 		return false;
 	}
 
-	pr_err("pval.intval: %d\n", pval.intval);
+	pr_debug("pval.intval: %d\n", pval.intval);
 
 	if (pval.intval == 1)
 		return true;
@@ -799,7 +799,7 @@ static int usbpd_pm_check_sec_batt_present(struct usbpd_pm *pdpm)
 		pdpm->cp_sec_psy, POWER_SUPPLY_PROP_TI_BATTERY_PRESENT, &val);
 	if (!ret)
 		pdpm->cp_sec.batt_connecter_present = !!val.intval;
-	pr_info("pdpm->cp_sec.batt_connecter_present:%d\n",
+	pr_debug("pdpm->cp_sec.batt_connecter_present:%d\n",
 		pdpm->cp_sec.batt_connecter_present);
 	return ret;
 }
@@ -1420,7 +1420,7 @@ static int usbpd_pm_sm(struct usbpd_pm *pdpm)
 		pdpm->is_temp_out_fc2_range =
 			pd_disable_cp_by_jeita_status(pdpm);
 		usbpd_pm_check_sec_batt_present(pdpm);
-		pr_info("is_temp_out_fc2_range:%d\n",
+		pr_debug("is_temp_out_fc2_range:%d\n",
 			pdpm->is_temp_out_fc2_range);
 		pd_get_batt_capacity(pdpm, &capacity);
 		effective_fcc_val = usbpd_get_effective_fcc_val(pdpm);
@@ -1429,11 +1429,11 @@ static int usbpd_pm_sm(struct usbpd_pm *pdpm)
 			curr_fcc_lmt = min(pm_config.bat_curr_lp_lmt,
 					   effective_fcc_val);
 			curr_ibus_lmt = curr_fcc_lmt >> 1;
-			pr_info("curr_ibus_lmt:%d\n", curr_ibus_lmt);
+			pr_debug("curr_ibus_lmt:%d\n", curr_ibus_lmt);
 		}
 
 		if (pdpm->cp.vbat_volt < pm_config.min_vbat_for_cp) {
-			pr_info("batt_volt %d, waiting...\n",
+			pr_debug("batt_volt %d, waiting...\n",
 				pdpm->cp.vbat_volt);
 		} else if ((pdpm->cp.vbat_volt >
 				    pm_config.bat_volt_lp_lmt -
@@ -1445,15 +1445,15 @@ static int usbpd_pm_sm(struct usbpd_pm *pdpm)
 				pdpm->cp.vbat_volt);
 			usbpd_pm_move_state(pdpm, PD_PM_STATE_FC2_EXIT);
 		} else if (!pd_get_bms_digest_verified(pdpm)) {
-			pr_info("bms digest is not verified, waiting...\n");
+			pr_debug("bms digest is not verified, waiting...\n");
 		} else if (thermal_level >= pdpm->therm_level_threshold ||
 			   pdpm->is_temp_out_fc2_range) {
-			pr_info("thermal level is too high, waiting...\n");
+			pr_debug("thermal level is too high, waiting...\n");
 		} else if (pdpm->sw.night_charging) {
-			pr_info("night charging is open, waiting...\n");
+			pr_debug("night charging is open, waiting...\n");
 		} else if (effective_fcc_val <
 			   START_DRIECT_CHARGE_FCC_MIN_THR) {
-			pr_info("effective fcc is below start dc threshold, waiting...\n");
+			pr_debug("effective fcc is below start dc threshold, waiting...\n");
 		} else if (pdpm->cp_sec_enable &&
 			   !pdpm->cp_sec.batt_connecter_present &&
 			   !pdpm->chg_enable_k81) {
