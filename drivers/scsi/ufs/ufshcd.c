@@ -48,6 +48,7 @@
 #include "ufs_quirks.h"
 #include "unipro.h"
 #include "ufs-sysfs.h"
+#include <linux/mi_memory.h>
 #include "ufs-debugfs.h"
 #include "ufs-qcom.h"
 
@@ -57,6 +58,13 @@ static int ufshcd_wb_buf_flush_enable(struct ufs_hba *hba);
 static int ufshcd_wb_buf_flush_disable(struct ufs_hba *hba);
 static bool ufshcd_wb_is_buf_flush_needed(struct ufs_hba *hba);
 static int ufshcd_wb_toggle_flush_during_h8(struct ufs_hba *hba, bool set);
+
+/* Record every UFS error for the mi_memory nodes, also without debugfs. */
+#define ufsdbg_set_err_state(hba)			\
+	do {						\
+		(ufsdbg_set_err_state)(hba);		\
+		mi_memory_ufs_error(__func__);		\
+	} while (0)
 
 #ifdef CONFIG_DEBUG_FS
 
@@ -6311,6 +6319,7 @@ static int ufshcd_slave_configure(struct scsi_device *sdev)
 	sdev->use_rpm_auto = 1;
 
 	ufshcd_crypto_setup_rq_keyslot_manager(hba, q);
+	mi_memory_set_ufs_sdev(sdev);
 
 	return 0;
 }
@@ -6324,6 +6333,7 @@ static void ufshcd_slave_destroy(struct scsi_device *sdev)
 	struct ufs_hba *hba;
 	struct request_queue *q = sdev->request_queue;
 
+	mi_memory_clear_ufs_sdev(sdev);
 	hba = shost_priv(sdev->host);
 	/* Drop the reference as it won't be needed anymore */
 	if (ufshcd_scsi_to_upiu_lun(sdev->lun) == UFS_UPIU_UFS_DEVICE_WLUN) {

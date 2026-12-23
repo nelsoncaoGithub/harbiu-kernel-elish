@@ -691,6 +691,15 @@ config GPIO_TESTING_MODE
 	help
 	  Enable driver for a simple testing mode detection
 
+config MI_MEMORY_SYSFS
+	bool "Xiaomi memory information nodes"
+	depends on SCSI_UFSHCD=y && QCOM_SMEM
+	default n
+	help
+	  Exposes UFS health, descriptors and error state plus DDR vendor
+	  information under /sys/class/mi_memory/mi_memory_device, using the
+	  layout Xiaomi's vendor tools read.
+
 config PERF_HELPER
 	bool "Performance helper (/proc/perflock_records)"
 	depends on PROC_FS

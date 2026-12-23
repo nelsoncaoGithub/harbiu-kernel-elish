@@ -1160,22 +1160,12 @@ static DEVICE_ATTR(queue_ramp_up_period, S_IRUGO | S_IWUSR,
 
 int ufshcd_get_hynix_hr(struct scsi_device *sdev, u8 *buf, u32 size);
 
-static ssize_t
-sdev_show_hr(struct device *dev,
-			       struct device_attribute *attr,
-			       char *buf)
+ssize_t scsi_sdev_hr_show(struct scsi_device *sdev, char *buf)
 {
-	struct scsi_device *sdev;
 	int i, n = 0;
 	int err = 0;
 	int len = 512; /*0x200*/
 	char *hr;
-
-	sdev = to_scsi_device(dev);
-	if (!sdev) {
-		pr_err("get sdev fail\n");
-		return n;
-	}
 
 	hr =  kzalloc(len, GFP_KERNEL);
 	if (!hr) {
@@ -1185,7 +1175,8 @@ sdev_show_hr(struct device *dev,
 
 	if (!strncmp(sdev->vendor, "WDC", 3)) {
 		err = scsi_sdr(sdev, hr, len);
-	} else if (!strncmp(sdev->vendor, "TOSHIBA", 7)) {
+	} else if (!strncmp(sdev->vendor, "TOSHIBA", 7) ||
+		   !strncmp(sdev->vendor, "KIOXIA", 6)) {
 		err = scsi_hr_inquiry(sdev, hr, len);
 	} else if (!strncmp(sdev->vendor, "SAMSUNG", 7)) {
 		err = scsi_osv(sdev, hr, 0x1c);/*0x200 is the same with 0x1c*/
@@ -1209,6 +1200,12 @@ sdev_show_hr(struct device *dev,
 out:
 	kfree(hr);
 	return n;
+}
+
+static ssize_t
+sdev_show_hr(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	return scsi_sdev_hr_show(to_scsi_device(dev), buf);
 }
 
 static DEVICE_ATTR(hr, S_IRUGO | S_IWUSR,
