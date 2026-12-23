@@ -19,6 +19,7 @@
 #include <linux/mm.h>
 #include <linux/slab.h>
 #include <linux/tcp.h>
+#include <linux/udp.h>
 #include <linux/ip.h>
 #include <linux/version.h>
 #include <linux/skbuff.h>
@@ -32,6 +33,7 @@
 #include <linux/debugfs.h>
 #include <linux/proc_fs.h>
 #include <linux/list.h>
+#include <net/sock.h>
 
 #include "sla_stats.h"
 
@@ -48,6 +50,9 @@
 static struct sla_config config_data;
 static u64 pkt_alloc_num;
 static u64 pkt_free_num;
+
+static struct sla_voip_state voip_state;
+static DEFINE_SPINLOCK(voip_lock);
 
 LIST_HEAD(sla_iface_list);
 
@@ -130,14 +135,17 @@ static inline void pkt_lock_init(void)
 	spin_lock_init(&pkt_spin_lock);
 }
 
-static inline void pkt_lock(void)
+static inline unsigned long pkt_lock(void)
 {
-	spin_lock(&pkt_spin_lock);
+	unsigned long flags;
+
+	spin_lock_irqsave(&pkt_spin_lock, flags);
+	return flags;
 }
 
-static inline void pkt_unlock(void)
+static inline void pkt_unlock(unsigned long flags)
 {
-	spin_unlock(&pkt_spin_lock);
+	spin_unlock_irqrestore(&pkt_spin_lock, flags);
 }
 
 static spinlock_t list_spin_lock;
@@ -233,42 +241,30 @@ static void pkt_hlist_print(void)
 
 static bool sla_pkt_valid(struct sk_buff *skb, u8 link_type)
 {
-	int i;
 	u16 local_port;
-	u16 ext_port;
 	u16 len;
+	unsigned long flags;
 	struct tcphdr *tcph;
 	struct uplink_pkt *pkt;
 
 	if (IPPROTO_TCP != ip_hdr(skb)->protocol)
 		return false;
 
-	if (link_type == LT_UPLINK) {
+	if (link_type == LT_UPLINK)
 		local_port = ntohs(tcp_hdr(skb)->source);
-		ext_port = ntohs(tcp_hdr(skb)->dest);
-	} else {
+	else
 		local_port = ntohs(tcp_hdr(skb)->dest);
-		ext_port = ntohs(tcp_hdr(skb)->source);
-	}
-
-	for (i = 0; (i < PORTS_MAX) && (config_data.ports[i] != 0); i++)
-		if (ext_port == config_data.ports[i])
-			break;
-
-	if ((i == PORTS_MAX) ||
-			ext_port != config_data.ports[i])
-		return false;
 
 	len = ntohs(ip_hdr(skb)->tot_len) -
 	      (ip_hdr(skb)->ihl * 4 + tcp_hdrlen(skb));
 	if (len == 0) {
 		tcph = tcp_hdr(skb);
 		if (tcph->fin || tcph->rst) {
-			pkt_lock();
+			flags = pkt_lock();
 			pkt = pkt_find(local_port);
 			if (pkt)
 				pkt_release(pkt);
-			pkt_unlock();
+			pkt_unlock(flags);
 		}
 		return false;
 	}
@@ -314,6 +310,7 @@ static unsigned int sla_ipv4_in(void *priv, struct sk_buff *skb,
 	bool consolidated = false;
 	struct sla_interface *iface = NULL;
 	unsigned long flags;
+	unsigned long pkt_flags;
 
 	if (config_data.enable && config_data.rate_on) {
 		if (!sla_pkt_valid(skb, LT_DOWNLINK))
@@ -338,7 +335,7 @@ static unsigned int sla_ipv4_in(void *priv, struct sk_buff *skb,
 		entry->size = skb->len + 14; //14 is mac len
 		entry->port = ntohs(tcp_hdr(skb)->dest);
 
-		pkt_lock();
+		pkt_flags = pkt_lock();
 		pkt = pkt_find(entry->port);
 		if (pkt) {
 			pkt_release(pkt);
@@ -347,7 +344,7 @@ static unsigned int sla_ipv4_in(void *priv, struct sk_buff *skb,
 			entry->discard = 0;
 			consolidated = sla_pkt_consolidate(p);
 		}
-		pkt_unlock();
+		pkt_unlock(pkt_flags);
 
 		if (!consolidated) {
 			p->cur_idx++;
@@ -363,6 +360,36 @@ static unsigned int sla_ipv4_in(void *priv, struct sk_buff *skb,
 	return NF_ACCEPT;
 }
 
+/*
+ * Remember the peer of the first UDP flow of the configured VoIP app, so that
+ * slad can pick the link for it. DNS is not part of the call. Returns true
+ * when the packet was handled here and needs no TCP accounting.
+ */
+static bool sla_voip_out(struct sk_buff *skb)
+{
+	const struct sock *sk = skb->sk;
+	u32 uid = READ_ONCE(config_data.voip_uid);
+
+	if (!READ_ONCE(config_data.voip_enable) || !uid)
+		return false;
+	if (ip_hdr(skb)->protocol != IPPROTO_UDP || IS_ERR_OR_NULL(sk) ||
+	    !sk_fullsock(sk))
+		return false;
+
+	if (from_kuid(&init_user_ns, sk->sk_uid) == uid &&
+	    udp_hdr(skb)->dest != htons(53)) {
+		unsigned long flags;
+
+		spin_lock_irqsave(&voip_lock, flags);
+		if (!voip_state.address) {
+			voip_state.address = ip_hdr(skb)->daddr;
+			voip_state.port = udp_hdr(skb)->dest;
+		}
+		spin_unlock_irqrestore(&voip_lock, flags);
+	}
+	return true;
+}
+
 static unsigned int sla_ipv4_out(void *priv, struct sk_buff *skb,
 				 const struct nf_hook_state *state)
 {
@@ -371,6 +398,9 @@ static unsigned int sla_ipv4_out(void *priv, struct sk_buff *skb,
 	struct timespec tm;
 	struct sla_interface *iface = NULL;
 	unsigned long flags;
+
+	if (config_data.enable && sla_voip_out(skb))
+		return NF_ACCEPT;
 
 	if (config_data.enable && config_data.rate_on) {
 		if (!sla_pkt_valid(skb, LT_UPLINK))
@@ -674,6 +704,40 @@ static void sla_stats_enable(void)
 	config_data.rate_on = 1;
 }
 
+/* Fetch and clear the recorded VoIP peer. */
+static void voip_state_take(struct sla_voip_state *out)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&voip_lock, flags);
+	if (out)
+		*out = voip_state;
+	memset(&voip_state, 0, sizeof(voip_state));
+	spin_unlock_irqrestore(&voip_lock, flags);
+}
+
+/* "address,port" in network byte order, consumed by the read like stock. */
+static ssize_t voip_file_read(struct file *file, char __user *user_buf,
+			      size_t count, loff_t *ppos)
+{
+	struct sla_voip_state st;
+	char buf[24];
+	int len;
+
+	if (*ppos)
+		return 0;
+	voip_state_take(&st);
+	len = scnprintf(buf, sizeof(buf), "%u,%d", (__force u32)st.address,
+			(__force u16)st.port);
+	return simple_read_from_buffer(user_buf, count, ppos, buf, len);
+}
+
+static const struct file_operations voip_fops = {
+	.owner = THIS_MODULE,
+	.read = voip_file_read,
+	.llseek = default_llseek,
+};
+
 static int config_file_show(struct seq_file *s, void *data)
 {
 	struct sla_config *config = (struct sla_config *)s->private;
@@ -693,6 +757,8 @@ static int config_file_show(struct seq_file *s, void *data)
 	seq_puts(s, "\n");
 	seq_printf(s, CMD_MAX_SIZE "%d\n", config->max_size);
 	seq_printf(s, CMD_LIMIT_TIME "%d\n", config->limit_time);
+	seq_printf(s, CMD_VOIP_ENABLE "%d\n", config->voip_enable);
+	seq_printf(s, CMD_VOIP_UID "%u\n", config->voip_uid);
 
 	return 0;
 }
@@ -842,6 +908,27 @@ static ssize_t config_file_write(struct file *filp, const char __user *buffer,
 		return count;
 	}
 
+	len = strlen(CMD_VOIP_ENABLE);
+	if (strncmp(cmd, CMD_VOIP_ENABLE, len) == 0) {
+		if (cmd[len] == '0' && cmd[len + 1] == 0) {
+			WRITE_ONCE(config_data.voip_enable, 0);
+			voip_state_take(NULL);
+		} else if (cmd[len] == '1' && cmd[len + 1] == 0) {
+			voip_state_take(NULL);
+			WRITE_ONCE(config_data.voip_enable, 1);
+		}
+
+		return count;
+	}
+
+	len = strlen(CMD_VOIP_UID);
+	if (strncmp(cmd, CMD_VOIP_UID, len) == 0) {
+		WRITE_ONCE(config_data.voip_uid,
+			   simple_strtoul(&cmd[len], NULL, 10));
+
+		return count;
+	}
+
 	return count;
 }
 
@@ -893,6 +980,10 @@ static int __init sla_static_collector_init(void)
 		       __func__);
 		return -EPERM;
 	}
+
+	if (!proc_create("sla_voip_state", 0644, sla_dir, &voip_fops))
+		pr_err("#### %s Fail to create file: sla_voip_state\n",
+		       __func__);
 
 	return 0;
 }

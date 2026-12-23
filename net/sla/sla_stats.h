@@ -25,6 +25,8 @@
 #define CMD_WLAN_IFNAME     "wlan_interface="
 #define CMD_WWAN_IFNAME     "data_interface="
 #define CMD_IFACE_ADD       "iface="
+#define CMD_VOIP_ENABLE     "voip_enable="
+#define CMD_VOIP_UID        "voip_uid="
 #define PORTS_MAX           127
 #define CONFIG_CMD_MAX      (PORTS_MAX*6 + 18)  // 6 is max char num. strlen("xxxxx,"). 18 used for CMD_PORTS
 #define IF_NAME_LEN         16  //equal to IFNAMSIZ
@@ -45,6 +47,14 @@ struct sla_config
     u16 ports[PORTS_MAX];   // the local ports, sla will statistics packets under these ports
     u16 max_size;   // The max size of the consolidated packet
     u16 limit_time;   // The max time between consolidated packets
+    u8 voip_enable;   // 1: record the first UDP peer of voip_uid
+    u32 voip_uid;
+};
+
+struct sla_voip_state
+{
+    __be32 address;
+    __be16 port;
 };
 
 struct sla_stats_entry //16 bytes
