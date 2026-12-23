@@ -1742,6 +1742,31 @@ thermal_sconfig_store(struct device *dev,
 static DEVICE_ATTR(sconfig, 0664,
 		   thermal_sconfig_show, thermal_sconfig_store);
 
+static int balance_mode;
+
+static ssize_t
+thermal_balance_mode_show(struct device *dev,
+			  struct device_attribute *attr, char *buf)
+{
+	return snprintf(buf, PAGE_SIZE, "%d\n", READ_ONCE(balance_mode));
+}
+
+static ssize_t
+thermal_balance_mode_store(struct device *dev, struct device_attribute *attr,
+			   const char *buf, size_t len)
+{
+	int val, ret;
+
+	ret = kstrtoint(buf, 10, &val);
+	if (ret)
+		return ret;
+	WRITE_ONCE(balance_mode, val);
+	return len;
+}
+
+static DEVICE_ATTR(balance_mode, 0664,
+		   thermal_balance_mode_show, thermal_balance_mode_store);
+
 static ssize_t
 thermal_boost_show(struct device *dev,
 				      struct device_attribute *attr, char *buf)
@@ -1893,6 +1918,10 @@ static int create_thermal_message_node(void)
 		if (ret < 0)
 			pr_warn("Thermal: create sconfig node failed\n");
 
+		ret = sysfs_create_file(&thermal_message_dev.kobj, &dev_attr_balance_mode.attr);
+		if (ret < 0)
+			pr_warn("Thermal: create balance_mode node failed\n");
+
 		ret = sysfs_create_file(&thermal_message_dev.kobj, &dev_attr_boost.attr);
 		if (ret < 0)
 			pr_warn("Thermal: create boost node failed\n");
@@ -1932,6 +1961,7 @@ static void destroy_thermal_message_node(void)
 	sysfs_remove_file(&thermal_message_dev.kobj, &dev_attr_temp_state.attr);
 	sysfs_remove_file(&thermal_message_dev.kobj, &dev_attr_boost.attr);
 	sysfs_remove_file(&thermal_message_dev.kobj, &dev_attr_sconfig.attr);
+	sysfs_remove_file(&thermal_message_dev.kobj, &dev_attr_balance_mode.attr);
 	sysfs_remove_file(&thermal_message_dev.kobj, &dev_attr_ambient_sensor_temp.attr);
 	sysfs_remove_file(&thermal_message_dev.kobj, &dev_attr_ambient_sensor.attr);
 #ifdef CONFIG_DRM
