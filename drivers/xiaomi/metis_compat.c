@@ -162,6 +162,7 @@ module_param(cluaff_control, int, 0644);
 /* 冷启动唤醒窗口开关，实现在 kernel/sched/coldstart.c、rt.c（默认与 sheng 一致：0 / 1） */
 module_param(metis_wakeup_enable, int, 0644);
 module_param(metis_rtg_wakeup_enable, int, 0644);
+module_param(coldstart_ui_avoid_min, int, 0644);
 METIS_INT(metis_wakeup_task, 0);
 METIS_INT(preempt_sysprocess, 1);
 METIS_INT(limit_bgtask_sched, 0);

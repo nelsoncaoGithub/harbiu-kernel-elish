@@ -1588,6 +1588,46 @@ static int coldstart_ui_wake_cpu(struct task_struct *p)
 	return -1;
 }
 
+/*
+ * rt_energy_aware_wake_cpu() starts from the smallest cluster, and nothing
+ * moves a running RT task up afterwards: a main thread pushed off prime would
+ * stay on a little CPU until it sleeps, tens of ms.  So take the min-capacity
+ * CPUs out of its candidates.
+ *
+ * While a frame is composed, surfaceflinger, RenderEngine and crtc_commit
+ * briefly hold all bigger CPUs at once and only little ones are left in @mask.
+ * Return true then if @p already is on a bigger CPU: it is better off queued
+ * there.  As soon as one of those CPUs drops to a lower priority, the RT push
+ * IPI gets us back here with that CPU in the mask.
+ */
+static bool coldstart_ui_drop_min_cpus(struct task_struct *p,
+				       struct cpumask *mask)
+{
+	int tgid = cold_start_ui_tgid();
+	bool bigger = false;
+	int cpu;
+
+	if (likely(!tgid) || p->pid != tgid ||
+	    !READ_ONCE(coldstart_ui_avoid_min))
+		return false;
+
+	for_each_cpu(cpu, mask) {
+		if (!is_min_capacity_cpu(cpu) && cpu_active(cpu) &&
+		    !cpu_isolated(cpu)) {
+			bigger = true;
+			break;
+		}
+	}
+	if (!bigger)
+		return !is_min_capacity_cpu(task_cpu(p));
+
+	for_each_cpu(cpu, mask)
+		if (is_min_capacity_cpu(cpu))
+			cpumask_clear_cpu(cpu, mask);
+
+	return false;
+}
+
 static void coldstart_skip_ui_cpu(struct task_struct *p, struct cpumask *mask)
 {
 	struct task_struct *ui;
@@ -1623,8 +1663,21 @@ select_task_rq_rt(struct task_struct *p, int cpu, int sd_flag, int flags,
 	if (sd_flag == SD_BALANCE_WAKE) {
 		int ui_cpu = coldstart_ui_wake_cpu(p);
 
-		if (ui_cpu >= 0)
+		if (ui_cpu >= 0) {
+			/*
+			 * Prime runs an RT task we can't preempt: take another
+			 * bigger CPU if there is one, else queue on prime.
+			 */
+			if (READ_ONCE(coldstart_ui_avoid_min) &&
+			    p->prio >= cpu_rq(ui_cpu)->rt.highest_prio.curr) {
+				int target = find_lowest_rq(p);
+
+				if (target >= 0 && !is_min_capacity_cpu(target) &&
+				    p->prio < cpu_rq(target)->rt.highest_prio.curr)
+					ui_cpu = target;
+			}
 			return ui_cpu;
+		}
 	}
 
 	rq = cpu_rq(cpu);
@@ -2011,6 +2064,8 @@ static int find_lowest_rq(struct task_struct *task)
 		return -1; /* No targets found */
 
 	coldstart_skip_ui_cpu(task, lowest_mask);
+	if (coldstart_ui_drop_min_cpus(task, lowest_mask))
+		return -1; /* only little CPUs left, stay queued */
 
 	if (static_branch_unlikely(&sched_energy_present))
 		cpu = rt_energy_aware_wake_cpu(task);

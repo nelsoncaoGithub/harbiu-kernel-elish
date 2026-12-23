@@ -21,6 +21,7 @@
 
 int metis_wakeup_enable;		/* sheng default 0 */
 int metis_rtg_wakeup_enable = 1;	/* sheng default 1 */
+int coldstart_ui_avoid_min = 1;		/* 4.19 addition, see coldstart.h */
 
 static atomic_t cold_tgid = ATOMIC_INIT(0);
 static unsigned long cold_begin;	/* valid while cold_tgid != 0 */
