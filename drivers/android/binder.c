@@ -3297,6 +3297,56 @@ static inline u64 binder_clock(void)
 }
 #endif
 
+#ifdef CONFIG_MILLET
+/*
+ * Tell user space about a call into a frozen app. With the freeze-binder
+ * protocol the target may be binder-frozen as well (BINDER_FREEZE): if the
+ * caller is allowed to wake it, lift that here so that this very call goes
+ * through instead of failing with BR_FROZEN_REPLY.
+ */
+static void binder_millet_trans(struct binder_proc *proc,
+				struct binder_thread *thread,
+				struct binder_proc *target_proc,
+				struct binder_transaction_data *tr)
+{
+	bool oneway = tr->flags & TF_ONE_WAY;
+	struct millet_data data;
+	uid_t dst_uid;
+
+	if (!target_proc || !target_proc->tsk ||
+	    proc->pid == target_proc->pid)
+		return;
+
+	dst_uid = task_uid(target_proc->tsk).val;
+	if (dst_uid <= frozen_uid_min)
+		return;
+
+	memset(&data, 0, sizeof(struct millet_data));
+	data.pri[0] = BINDER_TRANS;
+	if (!oneway && millet_freezebinder_on() &&
+	    frozen_task_group(target_proc->tsk)) {
+		bool allowed = find_and_clear_piduid(task_uid(proc->tsk).val,
+						     proc->tsk, dst_uid);
+
+		binder_inner_proc_lock(target_proc);
+		if (!target_proc->is_frozen) {
+			data.pri[0] = BINDER_TRANS_NO_FREEZEBINDER;
+		} else if (allowed) {
+			target_proc->is_frozen = false;
+			data.pri[0] = BINDER_TRANS_NO_FREEZEBINDER;
+		}
+		binder_inner_proc_unlock(target_proc);
+	}
+
+	data.mod.k_priv.binder.trans.src_task = proc->tsk;
+	data.mod.k_priv.binder.trans.caller_tid = thread->pid;
+	data.mod.k_priv.binder.trans.dst_task = target_proc->tsk;
+	data.mod.k_priv.binder.trans.tf_oneway = oneway;
+	data.mod.k_priv.binder.trans.code = tr->code;
+	millet_sendmsg(BINDER_TYPE, target_proc->tsk, &data);
+}
+#endif
+
 static void binder_transaction(struct binder_proc *proc,
 			       struct binder_thread *thread,
 			       struct binder_transaction_data *tr, int reply,
@@ -3458,21 +3508,7 @@ static void binder_transaction(struct binder_proc *proc,
 		}
 		e->to_node = target_node->debug_id;
 #ifdef CONFIG_MILLET
-		if (target_proc
-			&& target_proc->tsk
-			&& (task_uid(target_proc->tsk).val > 10000)
-			&& (proc->pid != target_proc->pid)) {
-			struct millet_data data;
-
-			memset(&data, 0, sizeof(struct millet_data));
-			data.pri[0] =  BINDER_TRANS;
-			data.mod.k_priv.binder.trans.src_task = proc->tsk;
-			data.mod.k_priv.binder.trans.caller_tid = thread->pid;
-			data.mod.k_priv.binder.trans.dst_task = target_proc->tsk;
-			data.mod.k_priv.binder.trans.tf_oneway = tr->flags & TF_ONE_WAY;
-			data.mod.k_priv.binder.trans.code = tr->code;
-			millet_sendmsg(BINDER_TYPE, target_proc->tsk, &data);
-		}
+		binder_millet_trans(proc, thread, target_proc, tr);
 #endif
 
 		if (security_binder_transaction(proc->cred,
@@ -6061,6 +6097,31 @@ static int binder_open(struct inode *nodp, struct file *filp)
 }
 
 #ifdef CONFIG_MILLET
+/* With millet_binder_switch only synchronous transactions count as work. */
+static bool binder_worklist_busy_ilocked(struct list_head *list,
+					 struct binder_thread *thread)
+{
+	struct binder_transaction *t;
+	struct binder_work *w;
+	bool busy = false;
+
+	if (!millet_binder_switch)
+		return !binder_worklist_empty_ilocked(list);
+
+	list_for_each_entry(w, list, entry) {
+		if (w->type != BINDER_WORK_TRANSACTION)
+			continue;
+		t = container_of(w, struct binder_transaction, work);
+		spin_lock(&t->lock);
+		if (t->to_thread == thread && t->need_reply)
+			busy = true;
+		spin_unlock(&t->lock);
+		if (busy)
+			break;
+	}
+	return busy;
+}
+
 static enum BINDER_STAT query_binder_stats(struct binder_proc *proc)
 {
 	struct rb_node *n = NULL;
@@ -6075,7 +6136,7 @@ static enum BINDER_STAT query_binder_stats(struct binder_proc *proc)
 	data.uid = uid;
 
 	binder_inner_proc_lock(proc);
-	if (proc->tsk && !binder_worklist_empty_ilocked(&proc->todo)) {
+	if (proc->tsk && binder_worklist_busy_ilocked(&proc->todo, NULL)) {
 		data.mod.k_priv.binder.stat.task = proc->tsk;
 		data.mod.k_priv.binder.stat.pid = task_pid_nr(proc->tsk);
 		data.mod.k_priv.binder.stat.reason = BINDER_PROC_IN_BUSY;
@@ -6087,7 +6148,7 @@ static enum BINDER_STAT query_binder_stats(struct binder_proc *proc)
 		if (!thread->task)
 			continue;
 
-		if (!binder_worklist_empty_ilocked(&thread->todo)) {
+		if (binder_worklist_busy_ilocked(&thread->todo, thread)) {
 			data.mod.k_priv.binder.stat.task = thread->task;
 			data.mod.k_priv.binder.stat.tid = thread->pid;
 			data.mod.k_priv.binder.stat.pid = task_tgid_nr(thread->task);
@@ -6099,7 +6160,9 @@ static enum BINDER_STAT query_binder_stats(struct binder_proc *proc)
 			continue;
 
 		spin_lock(&thread->transaction_stack->lock);
-		if (thread->transaction_stack->to_thread == thread) {
+		if (thread->transaction_stack->to_thread == thread &&
+		    (!millet_binder_switch ||
+		     thread->transaction_stack->need_reply)) {
 			data.mod.k_priv.binder.stat.task = thread->task;
 			data.mod.k_priv.binder.stat.tid = thread->pid;
 			data.mod.k_priv.binder.stat.pid = task_tgid_nr(thread->task);
@@ -6152,7 +6215,6 @@ static void binder_recv_hook(void *data, unsigned int len)
 static int binder_sendmsg(struct task_struct *tsk,
 		struct millet_data *data, struct millet_sock *sk)
 {
-	int ret = 0;
 	struct task_struct *src_task;
 	struct task_struct *dst_task;
 
@@ -6170,10 +6232,24 @@ static int binder_sendmsg(struct task_struct *tsk,
 	data->mod.k_priv.binder.trans.dst_pid = task_pid_nr(dst_task);
 	data->uid = task_uid(dst_task).val;
 
-	if (frozen_task_group(tsk))
-		ret = millet_sendto_user(tsk, data, sk);
+	if (!frozen_task_group(tsk))
+		return 0;
 
-	return ret;
+	/*
+	 * A caller that may not wake the app is marked by adding 111 to the
+	 * reason; its oneway calls just queue up and are not worth a message.
+	 */
+	if (data->pri[0] != BINDER_BUFF_WARN &&
+	    data->pri[0] != BINDER_TRANS_NO_FREEZEBINDER &&
+	    millet_freezebinder_on() &&
+	    !find_and_clear_piduid(data->mod.k_priv.binder.trans.caller_uid,
+				   src_task, data->uid)) {
+		if (data->mod.k_priv.binder.trans.tf_oneway)
+			return 0;
+		data->pri[0] += MAGIC_FREEZE_BINDER;
+	}
+
+	return millet_sendto_user(tsk, data, sk);
 }
 
 static void binder_init_millet(struct millet_sock *sk)

@@ -51,9 +51,14 @@ int register_millet_hook(int type, recv_hook recv_from, send_hook send_to,
 		init_hook init);
 int unregister_millet_hook(int type);
 bool judge_millet_freeze_switch(void);
+bool millet_freezebinder_on(void);
+int find_and_clear_piduid(uid_t srcuid, struct task_struct *src, uid_t dstuid);
+void millet_pkg_stat_show(struct seq_file *m);
+extern bool millet_binder_switch;
 extern int frozen_uid_min;
 extern unsigned long binder_warn_ahead_space;
 #else
+static inline bool millet_freezebinder_on(void) { return false; }
 static int frozen_uid_min = 10000;
 static unsigned long binder_warn_ahead_space = WARN_AHEAD_SPACE;
 static inline int millet_sendmsg(enum MILLET_TYPE type, struct task_struct *t,

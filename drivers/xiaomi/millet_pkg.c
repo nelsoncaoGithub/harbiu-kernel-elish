@@ -10,6 +10,8 @@
 #include <linux/ktime.h>
 #include <linux/time.h>
 #include <linux/list.h>
+#include <linux/hashtable.h>
+#include <linux/slab.h>
 #include <linux/types.h>
 #include <net/sock.h>
 #include <net/ip.h>
@@ -18,41 +20,208 @@
 #include <net/inet6_hashtables.h>
 #include <linux/millet.h>
 
-#define MAX_REC_UID 64
-static atomic_t uid_rec[MAX_REC_UID];
+#define UID_HASH_BITS	6
+#define MAX_BLACK_REC	10
 
-int pkg_stat_show(struct seq_file *m, void *v)
+struct uid_table {
+	spinlock_t lock;
+	DECLARE_HASHTABLE(head, UID_HASH_BITS);
+};
+
+struct uid_entry {
+	uid_t uid;
+	struct hlist_node node;
+};
+
+#define UID_TABLE_INIT(name) { .lock = __SPIN_LOCK_UNLOCKED(name.lock) }
+
+/* uids whose incoming packets are reported */
+static struct uid_table uid_rec = UID_TABLE_INIT(uid_rec);
+/* uids that may wake a frozen app, or be woken by anybody */
+static struct uid_table core_uid_rec = UID_TABLE_INIT(core_uid_rec);
+/* system pids/uids that may not wake a frozen app */
+static atomic_t core_black_pid_rec[MAX_BLACK_REC];
+static atomic_t core_black_uid_rec[MAX_BLACK_REC];
+
+/*
+ * Freeze-binder protocol of HyperOS 4. User space enables it with a
+ * handshake, new_proto=N makes the kernel ignore that handshake.
+ */
+static bool freezebinder_enable;
+module_param(freezebinder_enable, bool, 0444);
+static bool new_proto = true;
+module_param(new_proto, bool, 0644);
+
+bool millet_freezebinder_on(void)
+{
+	return READ_ONCE(freezebinder_enable) && READ_ONCE(new_proto);
+}
+
+static struct uid_entry *uid_table_get(struct uid_table *t, uid_t uid)
+{
+	struct uid_entry *e;
+
+	hash_for_each_possible(t->head, e, node, uid)
+		if (e->uid == uid)
+			return e;
+	return NULL;
+}
+
+static void uid_table_add(struct uid_table *t, uid_t uid)
+{
+	struct uid_entry *e;
+	unsigned long flags;
+
+	if (!uid)
+		return;
+	e = kmalloc(sizeof(*e), GFP_KERNEL);
+	if (!e)
+		return;
+	e->uid = uid;
+
+	spin_lock_irqsave(&t->lock, flags);
+	if (!uid_table_get(t, uid)) {
+		hash_add(t->head, &e->node, uid);
+		e = NULL;
+	}
+	spin_unlock_irqrestore(&t->lock, flags);
+	kfree(e);
+}
+
+static bool uid_table_del(struct uid_table *t, uid_t uid)
+{
+	struct uid_entry *e;
+	unsigned long flags;
+
+	spin_lock_irqsave(&t->lock, flags);
+	e = uid_table_get(t, uid);
+	if (e)
+		hash_del(&e->node);
+	spin_unlock_irqrestore(&t->lock, flags);
+	kfree(e);
+	return e != NULL;
+}
+
+static bool uid_table_has(struct uid_table *t, uid_t uid)
+{
+	unsigned long flags;
+	bool found;
+
+	spin_lock_irqsave(&t->lock, flags);
+	found = uid_table_get(t, uid) != NULL;
+	spin_unlock_irqrestore(&t->lock, flags);
+	return found;
+}
+
+static void uid_table_clear(struct uid_table *t)
+{
+	struct uid_entry *e;
+	struct hlist_node *tmp;
+	unsigned long flags;
+	int i;
+
+	spin_lock_irqsave(&t->lock, flags);
+	hash_for_each_safe(t->head, i, tmp, e, node) {
+		hash_del(&e->node);
+		kfree(e);
+	}
+	spin_unlock_irqrestore(&t->lock, flags);
+}
+
+static void uid_table_show(struct seq_file *m, struct uid_table *t)
+{
+	struct uid_entry *e;
+	unsigned long flags;
+	int i;
+
+	spin_lock_irqsave(&t->lock, flags);
+	hash_for_each(t->head, i, e, node)
+		seq_printf(m, "%d,", e->uid);
+	spin_unlock_irqrestore(&t->lock, flags);
+}
+
+/* The arrays are only written under the netlink receive mutex. */
+static bool black_has(atomic_t *rec, int id)
 {
 	int i;
 
-	for (i = 0; i < MAX_REC_UID; i++)
-		if (atomic_read(&uid_rec[i]))
-			seq_printf(m, "%d\t", atomic_read(&uid_rec[i]));
-	seq_puts(m, "\n");
-
-	return 0;
+	for (i = 0; i < MAX_BLACK_REC; i++)
+		if (atomic_read(&rec[i]) == id)
+			return true;
+	return false;
 }
 
-static void pkg_add_uid(uid_t uid)
+static void black_add(atomic_t *rec, int id)
 {
-	int i, j;
-	uid_t inner_uid;
+	int i;
 
-	for (i = 0, j = MAX_REC_UID; i < MAX_REC_UID; i++) {
-		inner_uid = atomic_read(&uid_rec[i]);
-		if (inner_uid == 0 && j == MAX_REC_UID)
-			j = i;
-		else if (inner_uid == uid)
-			goto out;
+	if (id <= 0 || black_has(rec, id))
+		return;
+	for (i = 0; i < MAX_BLACK_REC; i++) {
+		if (!atomic_read(&rec[i])) {
+			atomic_set(&rec[i], id);
+			return;
+		}
 	}
+	pr_err("%s : add id:%d failed (full)!\n", __func__, id);
+}
 
-	if (j < MAX_REC_UID)
-		atomic_set(&uid_rec[j], uid);
-	else
-		pr_err("%s : add uid:%d failed (full)!\n", __func__, uid);
+static void black_del(atomic_t *rec, int id)
+{
+	int i;
 
-out:
-	return;
+	for (i = 0; i < MAX_BLACK_REC; i++)
+		if (id && atomic_read(&rec[i]) == id)
+			atomic_set(&rec[i], 0);
+}
+
+static void black_show(struct seq_file *m, atomic_t *rec)
+{
+	int i, id;
+
+	for (i = 0; i < MAX_BLACK_REC; i++) {
+		id = atomic_read(&rec[i]);
+		if (id)
+			seq_printf(m, "%d,", id);
+	}
+}
+
+void millet_pkg_stat_show(struct seq_file *m)
+{
+	seq_printf(m, "freezebinder_enable: %d\ncore_uid_rec:",
+		   millet_freezebinder_on());
+	uid_table_show(m, &core_uid_rec);
+	seq_puts(m, "\nuid_rec:");
+	uid_table_show(m, &uid_rec);
+	seq_puts(m, "\ncore_black_pid_rec:");
+	black_show(m, core_black_pid_rec);
+	seq_puts(m, "\ncore_black_uid_rec:");
+	black_show(m, core_black_uid_rec);
+	seq_puts(m, "\n");
+}
+
+/**
+ * find_and_clear_piduid() - may @src wake the frozen app @dstuid by binder?
+ * @srcuid:	uid of the caller
+ * @src:	calling task (the thread group leader binder keeps in proc->tsk)
+ * @dstuid:	uid of the frozen target
+ *
+ * Apps may only do so when either side is on the core list; system callers
+ * may unless their pid or uid is black-listed.
+ */
+int find_and_clear_piduid(uid_t srcuid, struct task_struct *src, uid_t dstuid)
+{
+	uid_t appid = srcuid % 100000;
+
+	if (!srcuid || !millet_freezebinder_on())
+		return 1;
+	if (uid_table_has(&core_uid_rec, dstuid))
+		return 1;
+	if (black_has(core_black_pid_rec, src->pid))
+		return 0;
+	if (appid >= frozen_uid_min)
+		return uid_table_has(&core_uid_rec, srcuid);
+	return !black_has(core_black_uid_rec, appid);
 }
 
 static int pkg_sendmsg(struct task_struct *tsk, struct millet_data *data,
@@ -73,59 +242,63 @@ static int pkg_sendmsg(struct task_struct *tsk, struct millet_data *data,
 	return ret;
 }
 
-static void pkg_del_uid(uid_t uid)
+static void pkg_set_freezebinder(bool on)
 {
-	int i;
-	uid_t inner_uid;
+	struct millet_data data;
 
-	for (i = 0; i < MAX_REC_UID; i++) {
-		inner_uid = (uid_t)atomic_read(&uid_rec[i]);
-		if (inner_uid == uid) {
-			atomic_set(&uid_rec[i], 0);
-			break;
-		}
-	}
-}
+	if (on && !READ_ONCE(new_proto))
+		return;
 
-static void pkg_clear_all(void)
-{
-	int i;
+	WRITE_ONCE(freezebinder_enable, on);
+	pr_info("freezebinder_enable=%d\n", on);
+	if (!on)
+		return;
 
-	for (i = 0; i < MAX_REC_UID; i++)
-		atomic_set(&uid_rec[i], 0);
-}
-
-static int find_and_clear_uid(uid_t uid)
-{
-	int found = 0;
-	int i = 0;
-	uid_t inner_uid;
-
-	for (i = 0; i < MAX_REC_UID; i++) {
-		inner_uid = atomic_read(&uid_rec[i]);
-		if (unlikely(inner_uid == uid)) {
-			if (atomic_cmpxchg(&uid_rec[i], uid, 0) == uid)
-				found = 1;
-			break;
-		}
-	}
-
-	return found;
+	/* The echo tells user space that this kernel knows the protocol. */
+	memset(&data, 0, sizeof(data));
+	data.mod.k_priv.pkg.pkg_owner = MAGIC_FREEZE_BINDER;
+	if (millet_sendmsg(PKG_TYPE, current, &data) < 0)
+		pr_err("%s : up report failed!\n", __func__);
 }
 
 static void pkg_recv_hook(void *data, unsigned int len)
 {
 	struct millet_userconf *payload = (struct millet_userconf *)data;
+	int uid = payload->mod.u_priv.pkg.uid;
 
 	switch (payload->mod.u_priv.pkg.cmd) {
 	case ADD_UID:
-		pkg_add_uid(payload->mod.u_priv.pkg.uid);
+		uid_table_add(&uid_rec, uid);
 		break;
 	case DEL_UID:
-		pkg_del_uid(payload->mod.u_priv.pkg.uid);
+		uid_table_del(&uid_rec, uid);
 		break;
 	case CLEAR_ALL_UID:
-		pkg_clear_all();
+		uid_table_clear(&uid_rec);
+		break;
+	case ADD_CORE_UID:
+		if (uid == MAGIC_FREEZE_BINDER)
+			pkg_set_freezebinder(true);
+		else
+			uid_table_add(&core_uid_rec, uid);
+		break;
+	case DEL_CORE_UID:
+		if (uid == MAGIC_FREEZE_BINDER)
+			pkg_set_freezebinder(false);
+		else
+			uid_table_del(&core_uid_rec, uid);
+		break;
+	case ADD_CORE_BLACK_PID:
+		black_add(core_black_pid_rec, uid);
+		break;
+	case DEL_CORE_BLACK_PID:
+		black_del(core_black_pid_rec, uid);
+		break;
+	case ADD_CORE_BLACK_UID:
+		black_add(core_black_uid_rec, uid);
+		break;
+	case DEL_CORE_BLACK_UID:
+		black_del(core_black_uid_rec, uid);
 		break;
 	default:
 		break;
@@ -173,7 +346,7 @@ static unsigned int pkg_ip4_in(void *priv, struct sk_buff *skb,
 	if (uid < UID_MIN_VALUE)
 		return NF_ACCEPT;
 
-	found = find_and_clear_uid(uid);
+	found = uid_table_del(&uid_rec, uid);
 	if (!found)
 		return NF_ACCEPT;
 	memset(&data, 0, sizeof(data));
@@ -208,7 +381,7 @@ static unsigned int pkg_ip6_in(void *priv, struct sk_buff *skb,
 	if (uid < UID_MIN_VALUE)
 		return NF_ACCEPT;
 
-	found = find_and_clear_uid(uid);
+	found = uid_table_del(&uid_rec, uid);
 	if (!found)
 		return NF_ACCEPT;
 
@@ -266,11 +439,7 @@ static struct nf_hook_ops pkg_nf_ops[] = {
 static int __init millet_pkg_init(void)
 {
 	int ret;
-	int i;
 	struct net *net = &init_net;
-
-	for (i = 0; i < MAX_REC_UID; i++)
-		atomic_set(&uid_rec[i], 0);
 
 	ret = nf_register_net_hooks(net, pkg_nf_ops, ARRAY_SIZE(pkg_nf_ops));
 	if (ret < 0) {

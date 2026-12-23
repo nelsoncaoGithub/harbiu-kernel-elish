@@ -31,6 +31,9 @@ module_param(millet_debug, uint, 0644);
 module_param(frozen_uid_min, uint, 0644);
 module_param(binder_warn_ahead_space, ulong, 0644);
 module_param(millet_freeze_switch, int, 0660);
+/* 1: only synchronous work makes an app count as busy in binder queries */
+bool millet_binder_switch = true;
+module_param(millet_binder_switch, bool, 0644);
 enum MILLET_VERSION millet_v = VERSION_1_0;
 
 static void dump_send_msg(struct millet_data *msg)
@@ -310,6 +313,7 @@ static int millet_sock_show(struct seq_file *m, void *v)
 	seq_printf(m, "send_suc: %llu\n", total_send_suc);
 	seq_printf(m, "send_fail: %llu\n", total_send_fail);
 	seq_printf(m, "runtime: %llu us\n", total_runtime);
+	millet_pkg_stat_show(m);
 	return 0;
 }
 

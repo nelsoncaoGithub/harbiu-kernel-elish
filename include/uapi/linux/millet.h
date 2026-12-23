@@ -10,6 +10,8 @@
 #define UID_MIN_VALUE		10000
 #define NAME_MAXLEN		32
 #define EXT_LEN			6
+/* ADD/DEL_CORE_UID with this uid switches the freeze-binder protocol */
+#define MAGIC_FREEZE_BINDER	111
 
 enum MILLET_VERSION {
 	VERSION_1_0 = 1,
@@ -68,6 +70,8 @@ enum BINDER_EXTRA_MSG {
 	BINDER_REPLY,
 	BINDER_TRANS,
 	BINDER_THREAD_HAS_WORK,
+	/* target is not (or no longer) binder-frozen: thaw it right away */
+	BINDER_TRANS_NO_FREEZEBINDER,
 };
 
 enum PKG_CMD {
@@ -75,6 +79,12 @@ enum PKG_CMD {
 	ADD_UID,
 	DEL_UID,
 	CLEAR_ALL_UID,
+	ADD_CORE_UID = 100,
+	DEL_CORE_UID,
+	ADD_CORE_BLACK_PID,
+	DEL_CORE_BLACK_PID,
+	ADD_CORE_BLACK_UID,
+	DEL_CORE_BLACK_UID,
 	CMD_END,
 };
 
