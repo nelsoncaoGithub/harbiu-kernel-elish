@@ -4412,6 +4412,28 @@ static vm_fault_t __handle_mm_fault(struct vm_area_struct *vma,
  * hodling the mmap_sem.
  */
 
+/* Runtime switch: /sys/module/memory/parameters/speculative_page_fault */
+bool speculative_page_fault __read_mostly = true;
+module_param(speculative_page_fault, bool, 0644);
+
+/*
+ * remove_vma() calls vm_ops->close() without waiting for a speculative fault
+ * which still holds a reference on the VMA, so a driver ->fault() could use
+ * private data that was just released. Only handle anonymous memory and plain
+ * page cache mappings, whose handlers rely on nothing but vma->vm_file.
+ */
+static bool vma_can_speculate(struct vm_area_struct *vma, unsigned int flags)
+{
+	const struct vm_operations_struct *ops = READ_ONCE(vma->vm_ops);
+
+	if (!ops)
+		return true;
+	if (ops->close || ops->map_pages != filemap_map_pages ||
+	    vma_is_shmem(vma))
+		return false;
+	return !((flags & FAULT_FLAG_WRITE) && (vma->vm_flags & VM_SHARED));
+}
+
 /*
  * Tries to handle the page fault in a speculative way, without grabbing the
  * mmap_sem.
@@ -4456,8 +4478,9 @@ int __handle_speculative_fault(struct mm_struct *mm, unsigned long address,
 	if (unlikely((vma_is_anonymous(vmf.vma) && !vmf.vma->anon_vma) ||
 		(!vma_is_anonymous(vmf.vma) &&
 			!(vmf.vma->vm_flags & VM_SHARED) &&
-			(vmf.flags & FAULT_FLAG_WRITE) &&
-			!vmf.vma->anon_vma))) {
+			(flags & FAULT_FLAG_WRITE) &&
+			!vmf.vma->anon_vma)) ||
+		!vma_can_speculate(vmf.vma, flags)) {
 		trace_spf_vma_notsup(_RET_IP_, vmf.vma, address);
 		return VM_FAULT_RETRY;
 	}
@@ -4466,7 +4489,7 @@ int __handle_speculative_fault(struct mm_struct *mm, unsigned long address,
 	vmf.vma_page_prot = READ_ONCE(vmf.vma->vm_page_prot);
 
 	/* Can't call userland page fault handler in the speculative path */
-	if (unlikely(vmf.vma_flags & VM_UFFD_MISSING)) {
+	if (unlikely(vmf.vma_flags & __VM_UFFD_FLAGS)) {
 		trace_spf_vma_notsup(_RET_IP_, vmf.vma, address);
 		return VM_FAULT_RETRY;
 	}
@@ -4624,12 +4647,11 @@ out_walk:
 out_segv:
 	trace_spf_vma_access(_RET_IP_, vmf.vma, address);
 	/*
-	 * We don't return VM_FAULT_RETRY so the caller is not expected to
-	 * retrieve the fetched VMA.
+	 * Let the regular path decide: it reports SEGV_ACCERR for a protection
+	 * error, which user space relies on, while VM_FAULT_SIGSEGV would end
+	 * up as SEGV_MAPERR.
 	 */
-	put_vma(vmf.vma);
-	*vma = NULL;
-	return VM_FAULT_SIGSEGV;
+	return VM_FAULT_RETRY;
 }
 
 /*

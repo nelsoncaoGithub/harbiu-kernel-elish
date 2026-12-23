@@ -1546,6 +1546,7 @@ extern vm_fault_t handle_mm_fault(struct vm_area_struct *vma,
 			unsigned long address, unsigned int flags);
 
 #ifdef CONFIG_SPECULATIVE_PAGE_FAULT
+extern bool speculative_page_fault;
 extern int __handle_speculative_fault(struct mm_struct *mm,
 				      unsigned long address,
 				      unsigned int flags,
@@ -1558,7 +1559,8 @@ static inline int handle_speculative_fault(struct mm_struct *mm,
 	/*
 	 * Try speculative page fault for multithreaded user space task only.
 	 */
-	if (!(flags & FAULT_FLAG_USER) || atomic_read(&mm->mm_users) == 1) {
+	if (!READ_ONCE(speculative_page_fault) ||
+	    !(flags & FAULT_FLAG_USER) || atomic_read(&mm->mm_users) == 1) {
 		*vma = NULL;
 		return VM_FAULT_RETRY;
 	}
