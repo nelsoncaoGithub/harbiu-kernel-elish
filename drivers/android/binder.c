@@ -75,6 +75,7 @@
 
 #ifdef CONFIG_MILLET
 #include <linux/millet.h>
+#include <linux/xr_fbt.h>
 #endif
 #ifdef CONFIG_TASK_DELAY_ACCT
 #include <linux/delayacct.h>
@@ -5885,6 +5886,34 @@ err_bad_arg:
 	return ret;
 }
 
+/*
+ * Default priority of a new binder_proc, taken from the opener.  An RT policy
+ * that xr_fbt only lent to the opener (app main thread during cold start) must
+ * not become the process default: every idle pool thread would then be restored
+ * to RT for the lifetime of the process.  Use the policy it had before instead.
+ */
+static struct binder_priority binder_open_priority(void)
+{
+	struct binder_priority prio;
+	int policy = READ_ONCE(current->policy);
+
+	/* not lent (any more): look again, xr_fbt may just have taken it back */
+	if (is_rt_policy(policy) && !xr_fbt_borrowed_rt(current, &policy))
+		policy = READ_ONCE(current->policy);
+
+	if (is_rt_policy(policy)) {
+		prio.sched_policy = policy;
+		prio.prio = current->normal_prio;
+	} else if (is_fair_policy(policy)) {
+		prio.sched_policy = policy;
+		prio.prio = current->static_prio;
+	} else {
+		prio.sched_policy = SCHED_NORMAL;
+		prio.prio = NICE_TO_PRIO(0);
+	}
+	return prio;
+}
+
 static int binder_open(struct inode *nodp, struct file *filp)
 {
 	struct binder_proc *proc;
@@ -5910,13 +5939,7 @@ static int binder_open(struct inode *nodp, struct file *filp)
 	proc->cred = get_cred(filp->f_cred);
 	INIT_LIST_HEAD(&proc->todo);
 	init_waitqueue_head(&proc->freeze_wait);
-	if (binder_supported_policy(current->policy)) {
-		proc->default_priority.sched_policy = current->policy;
-		proc->default_priority.prio = current->normal_prio;
-	} else {
-		proc->default_priority.sched_policy = SCHED_NORMAL;
-		proc->default_priority.prio = NICE_TO_PRIO(0);
-	}
+	proc->default_priority = binder_open_priority();
 
 #ifdef CONFIG_PERF_CRITICAL_RT_TASK
 	if ((strncmp(proc->tsk->comm, "com.miui.home",

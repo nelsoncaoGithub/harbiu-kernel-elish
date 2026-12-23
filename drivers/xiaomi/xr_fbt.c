@@ -49,6 +49,7 @@
 #include <linux/coldstart.h>
 #include <linux/printk.h>
 #include <linux/pkg_stat.h>	/* migt_set/clear_xr_vip */
+#include <linux/xr_fbt.h>
 #include <linux/string.h>	/* memset；kstrtoint、clamp 在 4.19 的 linux/kernel.h */
 
 /* ------------------------------------------------------------------------ */
@@ -526,6 +527,35 @@ static int xr_apply_rt(struct xr_ent *e, struct task_struct *p, bool app)
 	e->rt_app = app;
 	atomic_inc(&c_rt_set);
 	return 0;
+}
+
+/*
+ * p 当前的 RR 是否是本驱动借给它的；是则由 *policy 带回借之前的 policy。
+ * 供 binder_open() 用：进程默认优先级是长期值，不能记成临时借来的 RT，否则
+ * 该进程所有空闲 binder 线程都会常驻 RR。设置 RT 与记录 own_rt 在同一次持锁
+ * 内完成，所以这里不会看到"已是 RR 但还没登记"的中间状态。
+ */
+bool xr_fbt_borrowed_rt(struct task_struct *p, int *policy)
+{
+	bool ret = false;
+	int i;
+
+	if (!xr_task_still_ours(p))
+		return false;
+
+	mutex_lock(&xr_lock);
+	for (i = 0; i < XR_TBL_SIZE; i++) {
+		struct xr_ent *e = &xr_tbl[i];
+
+		if (e->own_rt && e->task == p) {
+			ret = xr_task_still_ours(p);
+			if (ret)
+				*policy = e->saved_policy;
+			break;
+		}
+	}
+	mutex_unlock(&xr_lock);
+	return ret;
 }
 
 /* 调用方持有 xr_lock；不恢复调度（需要恢复的调用方先调 xr_restore） */
