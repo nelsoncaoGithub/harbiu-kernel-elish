@@ -6069,6 +6069,7 @@ static enum BINDER_STAT query_binder_stats(struct binder_proc *proc)
 	struct task_struct *tsk;
 	int uid = 0;
 
+	memset(&data, 0, sizeof(data));
 	if (proc->tsk)
 		uid = task_uid(proc->tsk).val;
 	data.uid = uid;
@@ -6126,6 +6127,7 @@ static void binder_recv_hook(void *data, unsigned int len)
 	bool idle_f = true;
 	struct millet_data sdata;
 
+	memset(&sdata, 0, sizeof(sdata));
 	mutex_lock(&binder_procs_lock);
 	hlist_for_each_entry(proc, &binder_procs, proc_node) {
 		if (proc != NULL && proc->tsk

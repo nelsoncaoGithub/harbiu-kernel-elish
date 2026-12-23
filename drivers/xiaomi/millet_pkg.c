@@ -176,6 +176,7 @@ static unsigned int pkg_ip4_in(void *priv, struct sk_buff *skb,
 	found = find_and_clear_uid(uid);
 	if (!found)
 		return NF_ACCEPT;
+	memset(&data, 0, sizeof(data));
 	data.mod.k_priv.pkg.owner_pid = 0;
 	data.mod.k_priv.pkg.pkg_owner = (int)uid;
 	if (millet_sendmsg(PKG_TYPE, current, &data) < 0)
@@ -211,6 +212,7 @@ static unsigned int pkg_ip6_in(void *priv, struct sk_buff *skb,
 	if (!found)
 		return NF_ACCEPT;
 
+	memset(&data, 0, sizeof(data));
 	data.mod.k_priv.pkg.owner_pid = 0;
 	data.mod.k_priv.pkg.pkg_owner = (int)uid;
 	if (millet_sendmsg(PKG_TYPE, current, &data) < 0)

@@ -1290,13 +1290,15 @@ int do_send_sig_info(int sig, struct siginfo *info, struct task_struct *p,
 		rekernel_report(SIGNAL, sig, task_tgid_nr(current), current, task_tgid_nr(p), p, false, NULL);
 #endif /* CONFIG_REKERNEL */
 #ifdef CONFIG_MILLET
-	struct millet_data data;
 
 	if (sig == SIGKILL
 		|| sig == SIGTERM
 		|| sig == SIGABRT
 		|| sig == SIGQUIT) {
+		struct millet_data data;
 
+		memset(&data, 0, sizeof(data));
+		data.pri[0] = sig;
 		data.mod.k_priv.sig.caller_task = current;
 		data.mod.k_priv.sig.killed_task = p;
 		data.mod.k_priv.sig.reason = KILLED_BY_PRO;

@@ -166,7 +166,7 @@ int millet_sendmsg(enum MILLET_TYPE type, struct task_struct *tsk,
 	}
 
 	if (!millet_sk.mod[type].send_to) {
-		pr_err("mod %d send_to interface is NULL");
+		pr_err("mod %d send_to interface is NULL\n", type);
 		return RET_ERR;
 	}
 
@@ -176,7 +176,7 @@ int millet_sendmsg(enum MILLET_TYPE type, struct task_struct *tsk,
 
 	if (ret < 0)
 		millet_sk.mod[type].stat.send_fail++;
-	else if (ret > 0)
+	else
 		millet_sk.mod[type].stat.send_suc++;
 
 	timecost = ktime_to_us(ktime_get()) - walltime;
@@ -241,6 +241,7 @@ static void recv_handler(struct sk_buff *skb)
 	case LOOPBACK_MSG: {
 		struct millet_data data;
 
+		memset(&data, 0, sizeof(data));
 		data.msg_type = LOOPBACK_MSG;
 		data.owner = payload->owner;
 		atomic_set(&millet_sk.mod[payload->owner].port, from);
@@ -334,16 +335,17 @@ static void stat_reset(void)
 static ssize_t millet_stat_write(struct file *filp, const char __user *buf,
 				 size_t count, loff_t *f_ops)
 {
-	unsigned char tmp = 0;
-	int value = 0;
+	char tmp;
 
-	get_user(tmp, buf);
-	if (!kstrtoint(&tmp, 10, &value)) {
-		pr_info("input value number: %d\n", value);
+	if (!count)
+		return 0;
+	if (get_user(tmp, buf))
+		return -EFAULT;
+	if (tmp == '1') {
 		stat_reset();
+		pr_info("stat reset now\n");
 	}
 
-	pr_warn("stat reset now\n");
 	return count;
 }
 
